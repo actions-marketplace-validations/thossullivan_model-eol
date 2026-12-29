@@ -6,7 +6,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { parseCliArgs } from '../lib/cli.mjs'
-import { assertValidFeed } from '../lib/validate-feed.mjs'
+import { SHA_PATTERN } from '../lib/receipts.mjs'
+import { assertValidFeedDocument } from '../lib/validate-document.mjs'
 import { readFeedRefreshReceipt } from './feed-refresh-receipt.mjs'
 
 const PUBLIC_BASE = 'https://thossullivan.github.io/model-eol'
@@ -47,8 +48,9 @@ const git = (repoDir, args, { encoding = 'utf8' } = {}) => {
 }
 
 const assertSha = (value, name) => {
-  if (!/^[0-9a-f]{40,64}$/i.test(value)) fail(`${name} must be a 40-64 character hexadecimal Git commit`)
-  return value.toLowerCase()
+  const commit = String(value).toLowerCase()
+  if (!SHA_PATTERN.test(commit)) fail(`${name} must be a 40-64 character hexadecimal Git commit`)
+  return commit
 }
 
 const writeJson = (file, value) => fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`)
@@ -153,7 +155,7 @@ export function buildPublicSite({
   const feeds = copyJsonDirectory({
     from: path.join(root, 'feeds'),
     to: path.join(output, 'feeds'),
-    validate: (feed, source) => assertValidFeed(feed, source),
+    validate: (feed, source) => assertValidFeedDocument(feed, source),
   })
 
   const changelog = spawnSync(process.execPath, [
@@ -174,6 +176,7 @@ export function buildPublicSite({
   writeJson(path.join(output, 'health.json'), {
     schema: 'model-eol/health@0.1',
     last_checked: receipt.checked_at,
+    held_back: (receipt.held_back ?? []).map(item => item.source),
     refresh_run: receipt.refresh_run,
     refresh_commit: receipt.refresh_commit,
     published_commit: sourceCommit,

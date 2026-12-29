@@ -12,11 +12,10 @@ import {
   branchFor,
   daysRemaining,
   hasMetadataMarker,
-  itemDigest,
+  logWarning,
   markdownCode,
   markdownLink,
   markdownText,
-  matchesAnyGlob,
   metadataLine,
   parseMetadata,
   repoPath,
@@ -24,9 +23,23 @@ import {
   staleWorkComment,
   stableJson,
 } from './lib/common.mjs'
+import {
+  contextFor,
+  effectiveEval,
+  evalConfigDigest,
+  evalIdentity,
+  feedContext,
+  groupDigest,
+  ignoredModelIds,
+  isIgnored,
+  modelGroups,
+  planDigest,
+} from '../lib/digests.mjs'
 import { assertValidPlanDocument } from '../lib/validate-document.mjs'
 import { captureWindowFor, lifecycleFor } from '../lib/feeds.mjs'
 import { parseCliArgs } from '../lib/cli.mjs'
+import { printable, printableLines } from '../lib/printable.mjs'
+import { EVAL_RESULTS_SCHEMA as EVAL_SCHEMA, assertValidEvalResults } from '../lib/receipts.mjs'
 import { loadConfig } from './lib/config.mjs'
 import { downloadFeeds } from './lib/feeds.mjs'
 import { capReport, readReportCapped, runEvalHook, reportForBody } from './lib/eval.mjs'
@@ -47,14 +60,21 @@ import {
   verifyRemoteBranchHead,
 } from './lib/git.mjs'
 
+export { contextFor }
+
 const ROOT = path.resolve(import.meta.dirname, '..')
 const CHECKER = path.join(ROOT, 'check.mjs')
 const VENDORED_FEEDS = path.join(ROOT, 'feeds')
 const PLAN_SCHEMA = 'model-eol.plan/0.1'
 const BOT_SCHEMA = 'model-eol.bot/0.1'
-const EVAL_SCHEMA = 'model-eol.eval/0.1'
 const EVAL_FAILURE_CHANNEL = 'configured-eval'
 const EVAL_ARTIFACT_MAX_BYTES = 64 * 1024 * 1024
+const EVAL_RESULT_OVERHEAD_BYTES = 4096
+
+export const evalArtifactBudget = (maxReportBytes, groupCount) => Math.min(
+  EVAL_ARTIFACT_MAX_BYTES,
+  Math.max(1024 * 1024, EVAL_RESULT_OVERHEAD_BYTES + groupCount * (6 * maxReportBytes + EVAL_RESULT_OVERHEAD_BYTES)),
+)
 const ISSUE_REASONS = new Set([
   'not-direct-api',
   'no-replacement',
@@ -146,7 +166,7 @@ const validateRepo = repo => {
   return repo
 }
 
-const spawnPlan = ({ workDir, config, configPath = null, feedsDir, checkerPath = CHECKER, warn = console.error }) => {
+const spawnPlan = ({ workDir, config, configPath = null, feedsDir, checkerPath = CHECKER, warn = logWarning }) => {
   const args = [checkerPath, 'plan', '.']
   if (configPath) args.push('--config', configPath)
   else {
@@ -207,32 +227,11 @@ const verifiedPlanArtifact = (file, generatedPlan) => {
   return artifact
 }
 
-const withoutGenerated = plan => {
-  const { generated, ...stable } = plan
-  return stable
-}
-
-const planDigest = plan => sha256(stableJson(withoutGenerated(plan)))
-
-const effectiveEval = (config, commandOverride = null) => ({
-  ...config.eval,
-  command: typeof commandOverride === 'string' && commandOverride.trim() ? commandOverride : config.eval.command,
-})
-
-const evalConfigDigest = settings => sha256(stableJson({
-  command: settings.command ?? null,
-  timeout_ms: settings.timeout_ms,
-  max_report_bytes: settings.max_report_bytes,
-  pass_env: settings.pass_env,
-}))
-
-const evalIdentity = (publisher, id, via) => `${publisher}\0${id}\0${via ?? ''}`
-
 const readJsonArtifact = (file, maxBytes, label) => {
   const absolute = asAbsolute(file)
   const artifact = readReportCapped(absolute, maxBytes + 1)
   if (artifact.missing) throw new Error(`${label} is missing`)
-  if (Buffer.byteLength(artifact.report) > maxBytes) throw new Error(`${label} exceeds ${maxBytes} bytes`)
+  if (artifact.truncated || Buffer.byteLength(artifact.report) > maxBytes) throw new Error(`${label} exceeds ${maxBytes} bytes`)
   try {
     return JSON.parse(artifact.report)
   } catch (error) {
@@ -242,33 +241,29 @@ const readJsonArtifact = (file, maxBytes, label) => {
 
 const readEvalResults = ({ file, config, commandOverride, plan, groups, baseHead }) => {
   const settings = effectiveEval(config, commandOverride)
-  const maxBytes = Math.min(EVAL_ARTIFACT_MAX_BYTES, Math.max(1024 * 1024, groups.length * (settings.max_report_bytes + 2048)))
+  const maxBytes = evalArtifactBudget(settings.max_report_bytes, groups.length)
   const artifact = readJsonArtifact(file, maxBytes, 'eval results artifact')
   if (artifact?.schema !== EVAL_SCHEMA) throw new Error(`refusing eval results schema ${artifact?.schema ?? 'missing'}; expected ${EVAL_SCHEMA}`)
+  try {
+    assertValidEvalResults(artifact)
+  } catch (error) {
+    throw new Error(`refusing eval results artifact: ${error.message}`)
+  }
   if (artifact.plan_digest !== planDigest(plan)) throw new Error('refusing eval results artifact: plan digest does not match the independently verified plan')
   if (artifact.eval_config_digest !== evalConfigDigest(settings)) throw new Error('refusing eval results artifact: eval configuration digest does not match')
-  if (typeof artifact.base_sha !== 'string' || !/^[0-9a-f]{40,64}$/.test(artifact.base_sha)) throw new Error('refusing eval results artifact: evaluated base commit is malformed or missing')
   if (artifact.base_sha !== baseHead) throw new Error(`refusing eval results artifact: evaluated base commit ${artifact.base_sha} does not match current default-branch head ${baseHead}`)
   const configured = Boolean(settings.command)
   if (artifact.configured !== configured) throw new Error('refusing eval results artifact: configured state does not match eval.command')
-  if (!Array.isArray(artifact.results)) throw new Error('refusing eval results artifact: results must be an array')
   if (artifact.results.length !== (configured ? groups.length : 0)) {
     throw new Error('refusing eval results artifact: expected exactly one result for every planned migration')
   }
   const expected = new Map(groups.map(group => [evalIdentity(group.publisher, group.id, group.via), group]))
   const results = new Map()
   for (const result of artifact.results) {
-    if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('refusing eval results artifact: result must be an object')
-    if (typeof result.publisher !== 'string' || !result.publisher || typeof result.id !== 'string' || !result.id) throw new Error('refusing eval results artifact: result identity is malformed')
-    if (result.via !== null && typeof result.via !== 'string') throw new Error('refusing eval results artifact: result clock is malformed')
     const key = evalIdentity(result.publisher, result.id, result.via)
     const group = expected.get(key)
     if (!group || results.has(key)) throw new Error('refusing eval results artifact: result identity is unexpected or duplicated')
     if (result.feed_digest !== group.feedDigest) throw new Error(`refusing eval results artifact: feed digest mismatch for ${group.publisher}/${group.id}`)
-    if (!['pass', 'fail', 'timeout'].includes(result.status)) throw new Error(`refusing eval results artifact: invalid status for ${group.publisher}/${group.id}`)
-    if (result.exit_code !== null && !Number.isSafeInteger(result.exit_code)) throw new Error(`refusing eval results artifact: invalid exit code for ${group.publisher}/${group.id}`)
-    if (result.status === 'pass' && result.exit_code !== 0) throw new Error(`refusing eval results artifact: passing result has a non-zero exit code for ${group.publisher}/${group.id}`)
-    if (result.report !== null && typeof result.report !== 'string') throw new Error(`refusing eval results artifact: invalid report for ${group.publisher}/${group.id}`)
     if (result.report !== null && Buffer.byteLength(result.report) > settings.max_report_bytes) throw new Error(`refusing eval results artifact: report exceeds configured cap for ${group.publisher}/${group.id}`)
     results.set(key, { status: result.status, exit_code: result.exit_code, report: result.report })
   }
@@ -289,95 +284,8 @@ const boundEvalResults = ({ file, config, commandOverride, plan, groups, baseHea
   }
 }
 
-const feedContext = feedsDir => {
-  const records = new Map()
-  let files = []
-  try {
-    files = fs.readdirSync(feedsDir).filter(file => file.endsWith('.json')).sort()
-  } catch {
-    return records
-  }
-  for (const file of files) {
-    let feed
-    try {
-      feed = JSON.parse(fs.readFileSync(path.join(feedsDir, file), 'utf8'))
-    } catch {
-      continue
-    }
-    if (feed?.spec !== 'model-eol/0.1' || !Array.isArray(feed.models)) continue
-    for (const entry of feed.models) {
-      for (const key of [entry.id, ...(entry.aliases ?? [])]) {
-        if (typeof key === 'string') records.set(`${feed.publisher}\0${key}`, { feed, entry })
-      }
-    }
-  }
-  return records
-}
-
-export const contextFor = (records, publisher, id, via) => {
-  const record = records.get(`${publisher}\0${id}`)
-  if (!record) return { announced: null, notes: [], entry: null }
-  const distribution = via ? (record.entry.distributions ?? []).find(item => item.via === via) : null
-  return {
-    announced: distribution ? distribution.announced ?? null : record.entry.announced ?? null,
-    notes: [record.feed.note, record.entry.notes].filter(Boolean),
-    entry: record.entry,
-  }
-}
-
-const ignoredModelIds = (plan, config) => {
-  const ignored = new Set(config.ignore.models)
-  const ids = new Set()
-  for (const item of [...plan.items, ...plan.issues]) {
-    if (item.id && (ignored.has(item.id) || ignored.has(item.matched))) ids.add(item.id)
-  }
-  return ids
-}
-
-const isIgnored = (entry, root, config, ignoredIds) => {
-  if (entry.id && ignoredIds.has(entry.id)) return true
-  if (entry.id && config.ignore.models.includes(entry.id)) return true
-  if (entry.matched && config.ignore.models.includes(entry.matched)) return true
-  return matchesAnyGlob(repoPath(entry.file, root), config.ignore.paths)
-}
-
-const buildModelGroups = (plan, config, root, records) => {
-  const ignoredIds = ignoredModelIds(plan, config)
-  const groups = new Map()
-  for (const item of plan.items) {
-    if (activeWaiver(item)) continue
-    if (isIgnored(item, root, config, ignoredIds)) continue
-    const via = Object.hasOwn(item, 'requested_via') ? item.requested_via : plan.via
-    const key = `${item.publisher}\0${item.id}\0${via ?? ''}`
-    if (!groups.has(key)) {
-      groups.set(key, {
-        kind: 'model',
-        id: item.id,
-        publisher: item.publisher,
-        items: [],
-        via,
-        branch: branchFor(item.publisher, item.id, via),
-        context: contextFor(records, item.publisher, item.id, via),
-      })
-    }
-    groups.get(key).items.push(item)
-  }
-  for (const group of groups.values()) {
-    group.items.sort((a, b) => `${a.file}:${a.line}:${a.occurrence}`.localeCompare(`${b.file}:${b.line}:${b.occurrence}`))
-    group.feedDigest = groupDigest(group.items, group.context?.entry)
-  }
-  return [...groups.values()].sort((a, b) => `${a.publisher}/${a.id}`.localeCompare(`${b.publisher}/${b.id}`))
-}
-
-// the capture section reads clocks outside the plan items, so they join the digest that gates body updates
-const clockRows = entry => entry
-  ? {
-      shutdown: entry.shutdown ?? null,
-      date_precision: entry.date_precision ?? null,
-      distributions: itemDigest((entry.distributions ?? []).map(row => ({ via: row.via, shutdown: row.shutdown ?? null, status: row.status ?? null, date_precision: row.date_precision ?? null }))),
-    }
-  : null
-const groupDigest = (items, entry) => sha256(stableJson({ items: itemDigest(items), clocks: clockRows(entry) }))
+const buildModelGroups = (plan, config, root, records) =>
+  modelGroups(plan, config, root, records, (publisher, id, via) => ({ branch: branchFor(publisher, id, via) }))
 
 const buildIssueGroups = (plan, config, root, records) => {
   const ignoredIds = ignoredModelIds(plan, config)
@@ -602,7 +510,7 @@ export const buildIssueBody = ({ group, now = new Date() }) => {
     ...(group.channel ? { channel: group.channel } : {}),
   }
   const evidence = group.issues
-    .map(issue => `- ${markdownText(`${repoPath(issue.file, group.root || '.')}:${issue.line} - ${issue.reason}${issue.matched ? ` (${issue.matched})` : ''}`)}`)
+    .map(issue => `- ${markdownCode(`${repoPath(issue.file, group.root || '.')}:${issue.line}`)} - ${markdownText(issue.reason)}${issue.matched ? ` (${markdownCode(issue.matched)})` : ''}`)
     .join('\n')
   const sections = [
     metadataLine(metadata),
@@ -812,12 +720,12 @@ const evalWorkspaceDrift = (root, planFiles, expectedHashes, expectedHead) => {
   return null
 }
 
-const writeJsonAtomic = (file, value) => {
+const writeTextAtomic = (file, text) => {
   const absolute = asAbsolute(file)
   fs.mkdirSync(path.dirname(absolute), { recursive: true })
   const temporary = `${absolute}.${process.pid}.${sha256(`${Date.now()}-${absolute}`).slice(0, 8)}.tmp`
   try {
-    fs.writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 })
+    fs.writeFileSync(temporary, text, { mode: 0o600 })
     fs.renameSync(temporary, absolute)
   } finally {
     fs.rmSync(temporary, { force: true })
@@ -834,7 +742,7 @@ export const evaluatePlan = async ({
   fetchImpl = globalThis.fetch,
   checkerPath = CHECKER,
   vendoredFeeds = VENDORED_FEEDS,
-  warn = message => console.error(message),
+  warn = logWarning,
   now = new Date(),
 } = {}) => {
   if (!planFile) throw new Error('--plan-file is required for evaluate')
@@ -943,7 +851,19 @@ export const evaluatePlan = async ({
       configured: Boolean(settings.command),
       results,
     }
-    writeJsonAtomic(outputFile, artifact)
+    const budget = evalArtifactBudget(settings.max_report_bytes, groups.length)
+    let encoded
+    try {
+      encoded = `${JSON.stringify(artifact, null, 2)}\n`
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error
+      throw new Error(`refusing eval: eval results artifact is too large to encode, over its ${budget}-byte budget; lower eval.max_report_bytes`)
+    }
+    const encodedBytes = Buffer.byteLength(encoded)
+    if (encodedBytes > budget) {
+      throw new Error(`refusing eval: eval results artifact would be ${encodedBytes} bytes, over its ${budget}-byte budget; lower eval.max_report_bytes`)
+    }
+    writeTextAtomic(outputFile, encoded)
     return { artifact, plan, config: { ...config, eval: settings }, degraded: Boolean(feedSet.degraded) }
   } finally {
     feedSet.cleanup()
@@ -1367,7 +1287,7 @@ export const formatDecisions = (decisions, { degraded = false } = {}) => {
     if (record.branch) lines.push(`  branch: ${record.branch}`)
     if (record.body) lines.push('  body:', record.body.split('\n').map(line => `    ${line}`).join('\n'))
   }
-  return lines.join('\n')
+  return printableLines(lines.join('\n'))
 }
 
 const BLOCKED_ACTIONS = new Set(['conflict', 'eval-failed', 'label-unavailable', 'report-only', 'stand-down'])
@@ -1430,7 +1350,7 @@ export const runBot = async ({
   evalResultsFile = null,
   evalCommandOverride = null,
   now = new Date(),
-  warn = message => console.error(message),
+  warn = logWarning,
 } = {}) => {
   if (deprecatedInlineEval || evalEnabled) {
     throw new Error('inline --eval was removed because publication is write-capable; run `model-eol-bot evaluate` in a read-only job and pass its manifest with MODEL_EOL_EVAL_RESULTS_FILE')
@@ -1570,6 +1490,8 @@ export const runBot = async ({
   }
 }
 
+export const evalResultLines = results => results.map(item => printable(`${item.status} ${item.publisher}/${item.id}`))
+
 export const main = async (argv = process.argv.slice(2), env = process.env) => {
   if (argv[0] === 'evaluate') {
     const options = parseEvaluateArgs(argv.slice(1))
@@ -1586,7 +1508,7 @@ export const main = async (argv = process.argv.slice(2), env = process.env) => {
       commandOverride: env.MODEL_EOL_EVAL_COMMAND || null,
     })
     appendEvalSummary(env.GITHUB_STEP_SUMMARY, result.artifact)
-    for (const item of result.artifact.results) console.log(`${item.status} ${item.publisher}/${item.id}`)
+    for (const line of evalResultLines(result.artifact.results)) console.log(line)
     return 0
   }
   const options = parseArgs(argv)
@@ -1613,7 +1535,7 @@ export const main = async (argv = process.argv.slice(2), env = process.env) => {
   if (options.dryRun) console.log(formatDecisions(result.decisions, { degraded: result.degraded }))
   else {
     if (result.degraded) console.log('model-eol status: degraded - vendored feed fallback enabled; no GitHub writes')
-    for (const item of result.decisions) console.log(`${item.action} ${item.group.publisher}/${item.group.kind === 'model' ? item.group.id : item.group.subject}`)
+    for (const item of result.decisions) console.log(printable(`${item.action} ${item.group.publisher}/${item.group.kind === 'model' ? item.group.id : item.group.subject}`))
   }
   appendDecisionSummary(env.GITHUB_STEP_SUMMARY, result.decisions, { degraded: result.degraded })
   return result.degraded || result.decisions.some(item => BLOCKED_ACTIONS.has(item.action)) ? 1 : 0
@@ -1630,7 +1552,7 @@ const invokedFile = (() => {
 
 if (invokedFile === fs.realpathSync(fileURLToPath(import.meta.url))) {
   main().then(code => process.exit(code)).catch(error => {
-    console.error(`model-eol bot: ${error.message}`)
+    console.error(printableLines(`model-eol bot: ${error.message}`))
     process.exit(2)
   })
 }

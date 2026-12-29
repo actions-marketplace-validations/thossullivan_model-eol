@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 
 import {
   DOCUMENT_TYPES,
+  detectDocumentType,
   loadDocumentSchemaCatalog,
   validateDocument,
 } from '../lib/validate-document.mjs'
@@ -16,7 +17,8 @@ import { normalizeConfig } from '../lib/config.mjs'
 import { loadFeeds } from '../lib/feeds.mjs'
 import { JsonSchemaRegistry, validateJsonSchema } from '../lib/json-schema.mjs'
 import { formatInventoryCycloneDX } from '../lib/reports.mjs'
-import { validateFeed } from '../lib/validate-feed.mjs'
+import { findDuplicateJsonKey } from '../lib/strict-json.mjs'
+import { MAX_GENERATED_LEAD_MS, futureGeneratedProblem, validateFeed } from '../lib/validate-feed.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const cli = path.join(root, 'check.mjs')
@@ -76,6 +78,15 @@ for (const [type, schema] of catalog.byType) {
   }
 }
 assert.equal(catalog.registry.assertReferences(), true, 'all local and cross-document references resolve')
+for (const [type, file, discriminator] of [
+  ['eval', 'model-eol.eval.schema.json', 'model-eol.eval/0.1'],
+  ['feed-refresh-receipt', 'model-eol.feed-refresh-receipt.schema.json', 'model-eol/feed-refresh-receipt@0.1'],
+  ['npm-release-result', 'model-eol.npm-release-result.schema.json', 'model-eol/npm-release-result@0.2'],
+  ['verification', 'model-eol.verification.schema.json', 'model-eol/verification@0.1'],
+]) {
+  assert.equal(catalog.byType.get(type)?.$id, `${canonicalBase}${file}`, `${type} receipt schema is registered under its canonical ID`)
+  assert.equal(detectDocumentType({ schema: discriminator }), type, `${discriminator} documents select the ${type} schema`)
+}
 
 const conflictingReplacement = validFeed()
 conflictingReplacement.models = [
@@ -131,6 +142,191 @@ for (const via of ['publisher', 'publisher-fallback', 'Publisher', 'PUBLISHER-FA
   reservedDistribution.models[0].distributions = [{ via }]
   assert(validateFeed(reservedDistribution).some(error => error.path === 'models[0].distributions[0].via' && error.message.includes('reserved publisher clock')), `the runtime feed validator rejects reserved clock ${via}`)
 }
+
+const parityFeed = mutate => {
+  const feed = validFeed()
+  feed.models = [{ id: 'parity-model', distributions: [{ via: 'parity-cloud' }] }]
+  mutate(feed, feed.models[0], feed.models[0].distributions[0])
+  return feed
+}
+const parityRejects = [
+  ['a 257-character via', (_, __, d) => { d.via = 'v'.repeat(257) }, '$.models[0].distributions[0].via', 'models[0].distributions[0].via'],
+  ['a via with a control character', (_, __, d) => { d.via = 'parity\u007fcloud' }, '$.models[0].distributions[0].via', 'models[0].distributions[0].via'],
+  ['a publisher with a control character', feed => { feed.publisher = 'parity\u0000' }, '$.publisher', 'publisher'],
+  ['a urn feed source', feed => { feed.source = 'urn:example:parity' }, '$.source', 'source'],
+  ['an ftp model source', (_, model) => { model.source = 'ftp://example.test/parity' }, '$.models[0].source', 'models[0].source'],
+  ['a mailto distribution source', (_, __, d) => { d.source = 'mailto:parity@example.test' }, '$.models[0].distributions[0].source', 'models[0].distributions[0].source'],
+  ['an httpx policy source', feed => { feed.policy = { min_notice_days: 30, source: 'httpx://example.test/policy' } }, '$.policy.source', 'policy.source'],
+  ['a 4097-character source URL', feed => { feed.source = `https://example.test/${'a'.repeat(4076)}` }, '$.source', 'source'],
+  ['a source URL with a C1 control character', feed => { feed.source = 'https://example.test/\u0085' }, '$.source', 'source'],
+  ['a 4097-character feed note', feed => { feed.note = 'x'.repeat(4097) }, '$.note', 'note'],
+  ['4097-character model notes', (_, model) => { model.notes = 'x'.repeat(4097) }, '$.models[0].notes', 'models[0].notes'],
+  ['a 4097-character replacement_note', (_, model) => { model.replacement_note = 'x'.repeat(4097) }, '$.models[0].replacement_note', 'models[0].replacement_note'],
+  ['notes with a newline', (_, model) => { model.notes = 'Line one.\nLine two.' }, '$.models[0].notes', 'models[0].notes'],
+  ['a replacement_note with a tab', (_, model) => { model.replacement_note = 'Set\treasoning.mode' }, '$.models[0].replacement_note', 'models[0].replacement_note'],
+  ['a feed note with a C1 control character', feed => { feed.note = 'parity\u0085note' }, '$.note', 'note'],
+  ['a tentative model without shutdown', (_, model) => { model.date_precision = 'tentative' }, '$.models[0]', 'models[0].shutdown'],
+  ['a tentative model with announced', (_, model) => { Object.assign(model, { date_precision: 'tentative', shutdown: '2027-06-01', announced: '2026-08-01' }) }, '$.models[0]', 'models[0].announced'],
+  ['a tentative distribution without shutdown', (_, __, d) => { d.date_precision = 'tentative' }, '$.models[0].distributions[0]', 'models[0].distributions[0].shutdown'],
+  ['a tentative distribution with announced', (_, __, d) => { Object.assign(d, { date_precision: 'tentative', shutdown: '2027-06-01', announced: '2026-08-01' }) }, '$.models[0].distributions[0]', 'models[0].distributions[0].announced'],
+  ['a retired tentative distribution', (_, __, d) => { Object.assign(d, { date_precision: 'tentative', shutdown: '2027-06-01', status: 'retired' }) }, '$.models[0].distributions[0]', 'models[0].distributions[0].status'],
+  ['an unsafe min_notice_days', feed => { feed.policy = { min_notice_days: 9007199254740992, source: 'https://example.test/policy' } }, '$.policy.min_notice_days', 'policy.min_notice_days'],
+  ['a 65-character generated', feed => { feed.generated = `2026-08-18T00:00:00.${'0'.repeat(44)}Z` }, '$.generated', 'generated'],
+  ['an empty distribution model_ids array', (_, __, d) => { d.model_ids = [] }, '$.models[0].distributions[0].model_ids', 'models[0].distributions[0].model_ids'],
+  ['a duplicate distribution model_ids entry', (_, __, d) => { d.model_ids = ['vendor.m-v1:0', 'vendor.m-v1:0'] }, '$.models[0].distributions[0].model_ids[1]', 'models[0].distributions[0].model_ids[1]'],
+  ['an invalid distribution channel model ID with space', (_, __, d) => { d.model_ids = ['vendor m'] }, '$.models[0].distributions[0].model_ids[0]', 'models[0].distributions[0].model_ids[0]'],
+  ['an empty external_ids object', (_, model) => { model.external_ids = {} }, '$.models[0].external_ids', 'models[0].external_ids'],
+  ['an empty external_ids channel key', (_, model) => { model.external_ids = { '': ['vendor/m'] } }, '$.models[0].external_ids[""]', 'models[0].external_ids[""]'],
+  ['an external_ids channel key with control character', (_, model) => { model.external_ids = { 'open\nrouter': ['vendor/m'] } }, '$.models[0].external_ids["open\\nrouter"]', 'models[0].external_ids["open\\nrouter"]'],
+  ['an empty external_ids array', (_, model) => { model.external_ids = { openrouter: [] } }, '$.models[0].external_ids.openrouter', 'models[0].external_ids.openrouter'],
+  ['a duplicate external_ids entry', (_, model) => { model.external_ids = { openrouter: ['vendor/m:beta', 'vendor/m:beta'] } }, '$.models[0].external_ids.openrouter[1]', 'models[0].external_ids.openrouter[1]'],
+  ['an invalid external_ids channel model ID starting with slash', (_, model) => { model.external_ids = { openrouter: ['/vendor/m'] } }, '$.models[0].external_ids.openrouter[0]', 'models[0].external_ids.openrouter[0]'],
+]
+for (const [label, mutate, schemaPath, codePath] of parityRejects) {
+  const feed = parityFeed(mutate)
+  assert(validateJsonSchema(feed, catalog.byType.get('feed')).some(error => error.path === schemaPath), `the feed schema rejects ${label} at ${schemaPath}`)
+  assert(validateFeed(feed).some(error => error.path === codePath), `the runtime feed validator rejects ${label} at ${codePath}`)
+}
+const parityAccepts = [
+  ['a 256-character via', (_, __, d) => { d.via = 'v'.repeat(256) }],
+  ['a via with spaces and a no-break space', (_, __, d) => { d.via = 'parity cloud\u00a0eu' }],
+  ['an upper-case HTTPS source', feed => { feed.source = 'HTTPS://EXAMPLE.TEST/parity' }],
+  ['a 4096-character source URL', feed => { feed.source = `https://example.test/${'a'.repeat(4075)}` }],
+  ['4096-character notes, note, and replacement_note', (feed, model) => { feed.note = model.notes = model.replacement_note = 'x'.repeat(4096) }],
+  ['notes with non-ASCII text', (_, model) => { model.notes = 'Fran\u00e7ais, caf\u00e9\u00a0ok' }],
+  ['a tentative model and distribution with shutdown', (_, model, d) => { Object.assign(model, { date_precision: 'tentative', shutdown: '2027-06-01' }); Object.assign(d, { date_precision: 'tentative', shutdown: '2027-07-01', status: 'legacy' }) }],
+  ['an earliest model without shutdown', (_, model) => { model.date_precision = 'earliest' }],
+  ['a retired exact distribution', (_, __, d) => { Object.assign(d, { date_precision: 'exact', shutdown: '2026-07-01', status: 'retired' }) }],
+  ['the largest safe min_notice_days', feed => { feed.policy = { min_notice_days: 9007199254740991, source: 'https://example.test/policy' } }],
+  ['a 64-character generated', feed => { feed.generated = `2026-08-18T00:00:00.${'0'.repeat(43)}Z` }],
+  ['distribution model_ids and external_ids', (_, model, d) => {
+    d.model_ids = ['vendor.parity-model-v1:0', 'publishers/vendor/models/parity-model@20260818']
+    model.external_ids = { openrouter: ['vendor/parity-model', 'vendor/parity-model:beta'] }
+  }],
+]
+for (const [label, mutate] of parityAccepts) {
+  const feed = parityFeed(mutate)
+  assert.deepEqual(validateJsonSchema(feed, catalog.byType.get('feed')), [], `the feed schema accepts ${label}`)
+  assert.deepEqual(validateFeed(feed), [], `the runtime feed validator accepts ${label}`)
+}
+
+const controlNotes = parityFeed((_, model) => { model.notes = 'Line one.\nLine two.' })
+assert.deepEqual(validateFeed(controlNotes), [{ path: 'models[0].notes', message: 'must not contain control characters' }], 'the runtime feed validator reports a control character once, at the field path')
+const longNote = parityFeed(feed => { feed.note = 'x'.repeat(4097) })
+assert.deepEqual(validateFeed(longNote), [{ path: 'note', message: 'must be at most 4096 characters' }], 'the runtime feed validator reports a length limit once, at the field path')
+
+for (const [field, value] of [['notes', 5], ['notes', ['Line one.\nLine two.']], ['replacement_note', { text: 'x' }], ['note', null]]) {
+  const feed = parityFeed((target, model) => { (field === 'note' ? target : model)[field] = value })
+  const at = field === 'note' ? 'note' : `models[0].${field}`
+  assert.deepEqual(validateFeed(feed), [{ path: at, message: 'must be a string' }], `the runtime feed validator rejects a non-string ${field} (${JSON.stringify(value)})`)
+}
+
+const withoutFormat = value => {
+  if (Array.isArray(value)) return value.map(withoutFormat)
+  if (!value || typeof value !== 'object') return value
+  return Object.fromEntries(Object.entries(value).filter(([key]) => key !== 'format').map(([key, child]) => [key, withoutFormat(child)]))
+}
+const formatlessFeedSchema = withoutFormat(catalog.byType.get('feed'))
+const feedSchemaPatterns = []
+const collectPatterns = value => {
+  if (!value || typeof value !== 'object') return
+  if (typeof value.pattern === 'string') feedSchemaPatterns.push(value.pattern)
+  Object.values(value).forEach(collectPatterns)
+}
+collectPatterns(catalog.byType.get('feed'))
+assert(feedSchemaPatterns.length >= 6, 'the feed schema has patterns to check')
+for (const pattern of feedSchemaPatterns) {
+  assert(!/\\[udDwWsSbB]|\(\?[=!<]/.test(pattern), `feed schema pattern ${JSON.stringify(pattern)} avoids escapes and lookarounds that differ across regex engines`)
+}
+const requiredWithoutProperty = []
+const collectRequired = (value, at) => {
+  if (!value || typeof value !== 'object') return
+  if (Array.isArray(value.required)) {
+    for (const name of value.required) if (!Object.hasOwn(value.properties ?? {}, name)) requiredWithoutProperty.push(`${at} requires ${name}`)
+  }
+  for (const [key, child] of Object.entries(value)) collectRequired(child, `${at}/${key}`)
+}
+collectRequired(catalog.byType.get('feed'), '#')
+assert.deepEqual(requiredWithoutProperty, [], 'every required feed property is defined beside it, as ajv strict mode needs')
+const kelvinFallback = `publisher-fallbac${String.fromCharCode(0x212a)}`
+for (const via of ['publisher', 'Publisher-Fallback', 'PUBLISHER', kelvinFallback]) {
+  const feed = parityFeed((_, __, d) => { d.via = via })
+  assert.deepEqual(validateJsonSchema(feed, catalog.byType.get('feed')), [], `the portable feed schema leaves reserved via ${JSON.stringify(via)} to the runtime validator`)
+  assert(validateFeed(feed).some(error => error.path === 'models[0].distributions[0].via' && error.message.includes('reserved')), `the runtime feed validator rejects reserved via ${JSON.stringify(via)}`)
+  const extFeed = parityFeed((_, model) => { model.external_ids = { [via]: ['vendor/parity-model'] } })
+  assert.deepEqual(validateJsonSchema(extFeed, catalog.byType.get('feed')), [], `the portable feed schema leaves reserved external_ids channel ${JSON.stringify(via)} to the runtime validator`)
+  assert(validateFeed(extFeed).some(error => error.message.includes('reserved')), `the runtime feed validator rejects reserved external_ids channel ${JSON.stringify(via)}`)
+}
+const overlappingExternalChannel = parityFeed((_, model) => { model.external_ids = { 'parity-cloud': ['vendor/parity-model'] } })
+assert.deepEqual(validateJsonSchema(overlappingExternalChannel, catalog.byType.get('feed')), [], 'the portable feed schema leaves external_ids/distribution channel overlap to the runtime validator')
+assert(validateFeed(overlappingExternalChannel).some(error => error.message.includes('duplicates distributor channel')), 'the runtime feed validator rejects an external_ids channel already present in distributions')
+const parityRoundTwoRejects = [
+  ['a repeated alias in one array', (_, model) => { model.aliases = ['parity-alias', 'parity-alias'] }, '$.models[0].aliases[1]', 'models[0].aliases[1]'],
+]
+for (const [label, mutate, schemaPath, codePath] of parityRoundTwoRejects) {
+  const feed = parityFeed(mutate)
+  assert(validateJsonSchema(feed, catalog.byType.get('feed')).some(error => error.path === schemaPath), `the feed schema rejects ${label} at ${schemaPath}`)
+  assert(validateFeed(feed).some(error => error.path === codePath), `the runtime feed validator rejects ${label} at ${codePath}`)
+}
+const parityShapeRejects = [
+  ['a basic-format shutdown date', (_, model) => { model.shutdown = '20270101' }, '$.models[0].shutdown', 'models[0].shutdown'],
+  ['a month-13 announced date', (_, model) => { Object.assign(model, { announced: '2026-13-01', shutdown: '2027-01-01' }) }, '$.models[0].announced', 'models[0].announced'],
+  ['a one-digit day in a distribution shutdown', (_, __, d) => { d.shutdown = '2027-01-1' }, '$.models[0].distributions[0].shutdown', 'models[0].distributions[0].shutdown'],
+  ['a generated without seconds', feed => { feed.generated = '2026-07-25T00:00Z' }, '$.generated', 'generated'],
+  ['a basic-format generated', feed => { feed.generated = '20260725T000000Z' }, '$.generated', 'generated'],
+  ['a generated with lower-case t and z', feed => { feed.generated = '2026-07-25t00:00:00z' }, '$.generated', 'generated'],
+  ['a generated at hour 24', feed => { feed.generated = '2026-07-25T24:00:00Z' }, '$.generated', 'generated'],
+  ['a shutdown date with Arabic-Indic digits', (_, model) => { model.shutdown = '\u0662\u0660\u0662\u0667-01-01' }, '$.models[0].shutdown', 'models[0].shutdown'],
+  ['a generated with a leap second', feed => { feed.generated = '2026-07-25T23:59:60Z' }, '$.generated', 'generated'],
+]
+for (const [label, mutate, schemaPath, codePath] of parityShapeRejects) {
+  const feed = parityFeed(mutate)
+  assert(validateJsonSchema(feed, formatlessFeedSchema).some(error => error.path === schemaPath && error.keyword === 'pattern'), `the feed schema rejects ${label} by pattern, without format assertions`)
+  assert(validateJsonSchema(feed, catalog.byType.get('feed')).some(error => error.path === schemaPath), `the feed schema rejects ${label}`)
+  assert(validateFeed(feed).some(error => error.path === codePath), `the runtime feed validator rejects ${label}`)
+}
+const parityRoundTwoAccepts = [
+  ['via values that only contain a reserved name', (_, model) => { model.distributions = ['publishers', 'my-publisher', 'publisher-fallback-eu', 'publisher fallback', `publi${String.fromCharCode(0x17f)}her`].map(via => ({ via })) }],
+  ['distinct aliases', (_, model) => { model.aliases = ['parity-alias', 'Parity-Alias'] }],
+  ['boundary dates and timestamps', (feed, model, d) => {
+    feed.generated = '2026-12-31T23:59:59.999-23:59'
+    Object.assign(model, { announced: '2024-02-29', shutdown: '2026-12-31', source: 'https://example.test/model' })
+    Object.assign(d, { announced: '0001-01-01', shutdown: '9999-12-31' })
+  }],
+]
+for (const [label, mutate] of parityRoundTwoAccepts) {
+  const feed = parityFeed(mutate)
+  assert.deepEqual(validateJsonSchema(feed, formatlessFeedSchema), [], `the feed schema without format assertions accepts ${label}`)
+  assert.deepEqual(validateJsonSchema(feed, catalog.byType.get('feed')), [], `the feed schema accepts ${label}`)
+  assert.deepEqual(validateFeed(feed), [], `the runtime feed validator accepts ${label}`)
+}
+
+const messageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eol-feed-messages-'))
+try {
+  const messageCases = [
+    ['tentative-no-shutdown', (_, model) => { model.date_precision = 'tentative' }, '$.models[0].shutdown: is required when date_precision is tentative'],
+    ['control-notes', (_, model) => { model.notes = 'Line one.\nLine two.' }, '$.models[0].notes: must not contain control characters'],
+    ['top-level-feed-key', feed => { feed.feed = 1 }, '$.feed: unknown field'],
+    ['top-level-dollar-key', feed => { feed.$ = 1 }, '$["$"]: unknown field'],
+    ['model-dotted-key', (_, model) => { model['x.y'] = 1 }, '$.models[0]["x.y"]: unknown field'],
+    ['impossible-shutdown', (_, model) => { model.shutdown = '2026-02-30' }, '$.models[0].shutdown: must be a real calendar date'],
+    ['generated-hour-24', feed => { feed.generated = '2026-07-25T24:00:00Z' }, '$.generated: must be an RFC 3339 date-time such as 2026-07-25T00:00:00Z'],
+  ]
+  for (const [name, mutate, message] of messageCases) {
+    const file = path.join(messageRoot, `${name}.json`)
+    writeJson(file, parityFeed(mutate))
+    const result = run(['validate', file])
+    assert.equal(result.code, 2, `validate exits 2 on ${name}`)
+    assert.equal(result.err, `${file}: ${message}\n`, `validate prints the runtime validator's message for ${name}, once`)
+  }
+} finally {
+  fs.rmSync(messageRoot, { recursive: true, force: true })
+}
+const leadingSpaceSource = parityFeed(feed => { feed.source = ' https://example.test/parity' })
+assert.deepEqual(validateFeed(leadingSpaceSource), [], 'the runtime feed validator alone accepts a source with a leading space')
+const leadingSpaceErrors = validateJsonSchema(leadingSpaceSource, catalog.byType.get('feed'))
+assert(leadingSpaceErrors.some(error => error.path === '$.source' && error.keyword === 'pattern'), 'the feed schema rejects a source with a leading space')
+assert(leadingSpaceErrors.every(error => !/[\u0000-\u001f\u007f-\u009f]/.test(error.message)) && leadingSpaceErrors.some(error => error.message.includes('\\u0000-\\u001f')), 'pattern errors print control characters in the pattern as escapes')
 
 const credentialEnvironmentNames = [
   'GITHUB_TOKEN', 'gh_auth', 'Actions_Runtime_URL', 'ssh_auth_sock',
@@ -506,7 +702,7 @@ try {
   writeJson(extraFieldPath, { ...validFeed(), unexpected: true })
   const extraField = run(['validate', extraFieldPath])
   assert.equal(extraField.code, 2, 'additional properties are rejected with exit 2')
-  assert.match(extraField.err, /\$\.unexpected: is not allowed/, 'additionalProperties reports the exact field path')
+  assert.match(extraField.err, /\$\.unexpected: unknown field/, 'an unknown field is reported at its exact path')
 
   const invalidDatePath = path.join(tempRoot, 'invalid-date.json')
   const invalidDate = validFeed()
@@ -514,13 +710,13 @@ try {
   writeJson(invalidDatePath, invalidDate)
   const invalidDateResult = run(['validate', invalidDatePath])
   assert.equal(invalidDateResult.code, 2, 'an impossible date exits 2')
-  assert.match(invalidDateResult.err, /\$\.models\[0\]\.shutdown: must match format date/, 'date validation reports the exact model field')
+  assert.match(invalidDateResult.err, /\$\.models\[0\]\.shutdown: must be a real calendar date/, 'date validation reports the exact model field')
 
   const invalidDateTimePath = path.join(tempRoot, 'invalid-date-time.json')
   writeJson(invalidDateTimePath, { ...validFeed(), generated: '2026-02-30T00:00:00Z' })
   const invalidDateTime = run(['validate', invalidDateTimePath])
   assert.equal(invalidDateTime.code, 2, 'an impossible date-time exits 2')
-  assert.match(invalidDateTime.err, /\$\.generated: must match format date-time/, 'date-time validation reports the exact metadata field')
+  assert.match(invalidDateTime.err, /\$\.generated: must be a real calendar date/, 'date-time validation reports the exact metadata field')
 
   const aggregated = run(['validate', feedPaths[0], malformedPath, invalidDateTimePath])
   assert.equal(aggregated.code, 2, 'batch validation exits 2 when any document fails')
@@ -590,6 +786,146 @@ try {
   const missing = run(['validate', path.join(tempRoot, 'missing.json')])
   assert.equal(missing.code, 2, 'an unreadable document exits 2')
   assert.match(missing.err, /could not read/, 'an unreadable document names the read failure')
+
+  const validatorTree = path.join(tempRoot, 'validate-feeds-tree')
+  for (const directory of ['lib', 'schema']) fs.cpSync(path.join(root, directory), path.join(validatorTree, directory), { recursive: true })
+  fs.mkdirSync(path.join(validatorTree, 'scripts'))
+  fs.copyFileSync(path.join(root, 'scripts/validate-feeds.mjs'), path.join(validatorTree, 'scripts/validate-feeds.mjs'))
+  fs.mkdirSync(path.join(validatorTree, 'feeds'))
+  fs.writeFileSync(path.join(validatorTree, 'feeds/schema-only.json'), JSON.stringify({
+    spec: 'model-eol/0.1',
+    publisher: 'test',
+    generated: '2026-08-01T00:00:00Z',
+    source: ' https://example.test/schema-only',
+    models: [{ id: 'schema-only-script-model' }],
+  }))
+  const schemaOnlyScript = spawnSync(process.execPath, [path.join(validatorTree, 'scripts/validate-feeds.mjs')], { encoding: 'utf8' })
+  assert.equal(schemaOnlyScript.status, 1, 'validate-feeds fails on a feed only the schema rejects')
+  assert.match(schemaOnlyScript.stderr, /schema-only\.json model schema-only-script-model: source: must match format uri/, 'validate-feeds names the schema failure')
+
+  const strictDir = name => {
+    const dir = path.join(tempRoot, `strict-${name}`)
+    fs.mkdirSync(dir)
+    return dir
+  }
+  const loadMessage = (dir, options) => {
+    try {
+      loadFeeds(dir, options)
+      return ''
+    } catch (error) {
+      return error.message
+    }
+  }
+
+  const duplicateCases = [
+    ['{"a":1,"a":2}', 'a'],
+    ['{"models":[{"id":"x","shutdown":"2027-01-01","shutdown":"2030-01-01"}]}', 'models[0].shutdown'],
+    ['{"models":[{"id":"x"},{"id":"y","distributions":[{"via":"v"},{"via":"w","via":"z"}]}]}', 'models[1].distributions[1].via'],
+    ['{"ab":1,"a\\u0062":2}', 'ab'],
+    ['{"a b":{"c":1,"c":2}}', '["a b"].c'],
+    ['[{"k":1},{"k":2,"k":3}]', '[1].k'],
+    ['{"notes":"x\\",{\\"notes\\":1,","notes":2}', 'notes'],
+  ]
+  for (const [source, expected] of duplicateCases) {
+    JSON.parse(source)
+    assert.equal(findDuplicateJsonKey(source), expected, `finds the duplicate key in ${source}`)
+  }
+  for (const source of [
+    '{"models":[{"id":"a"},{"id":"b"}]}',
+    '{"a":{"b":1},"b":{"a":1}}',
+    '{"notes":"\\"a\\":1,\\"a\\":2"}',
+    '{"a":"\\\\","b":"\\\\\\""}',
+    '[]', '"a"', 'null', '{}', ' { "a" : [ 1 , { } , "}" ] , "b" : 2 } ',
+  ]) {
+    JSON.parse(source)
+    assert.equal(findDuplicateJsonKey(source), null, `finds no duplicate key in ${source}`)
+  }
+
+  const duplicateFeedDir = strictDir('duplicate')
+  const duplicateFeedFile = path.join(duplicateFeedDir, 'duplicate.json')
+  fs.writeFileSync(duplicateFeedFile, '{"spec":"model-eol/0.1","publisher":"test","generated":"2026-08-18T00:00:00Z","source":"https://example.test/d","models":[{"id":"dup-model","shutdown":"2027-01-01","shutdown":"2030-01-01"}]}\n')
+  assert.match(loadMessage(duplicateFeedDir), /duplicate\.json model dup-model: models\[0\]\.shutdown: is a duplicate key/, 'feed loading rejects a repeated key and names its path')
+  const duplicateValidate = run(['validate', duplicateFeedFile])
+  assert.equal(duplicateValidate.code, 2, 'validate rejects a feed with a repeated key')
+  assert.match(duplicateValidate.err, /\$\.models\[0\]\.shutdown: is a duplicate key/, 'validate names the repeated key path')
+  const duplicateConfigFile = path.join(strictDir('duplicate-config'), 'config.json')
+  fs.writeFileSync(duplicateConfigFile, '{"days":30,"days":60}\n')
+  const duplicateConfig = run(['validate', '--type', 'config', duplicateConfigFile])
+  assert.equal(duplicateConfig.code, 2, 'validate rejects a repeated key in a non-feed document')
+  assert.match(duplicateConfig.err, /\$\.days: is a duplicate key/, 'validate names the repeated key in a config')
+  const duplicateCheck = run([fixture, '--feeds', duplicateFeedDir])
+  assert.equal(duplicateCheck.code, 2, 'check exits 2 on a feed with a repeated key')
+
+  const surrogateCases = [
+    [{ ...validFeed(), models: [{ id: 'test-model', notes: 'bad \ud800 text' }] }, 'models[0].notes'],
+    [{ ...validFeed(), note: '\udc00' }, 'note'],
+    [{ ...validFeed(), models: [{ id: 'test-model', '\ud800': 1 }] }, 'models[0]["\\ud800"]'],
+  ]
+  for (const [feed, at] of surrogateCases) {
+    assert(validateFeed(feed).some(error => error.path === at && error.message === 'must not contain a lone surrogate'), `validateFeed rejects a lone surrogate at ${at}`)
+  }
+  assert.deepEqual(validateFeed({ ...validFeed(), models: [{ id: 'test-model', notes: 'paired 😀 emoji' }] }), [], 'a surrogate pair is valid')
+  const manySurrogates = validateFeed({ ...validFeed(), models: [{ id: 'test-model', notes: Array(5000).fill('\ud800') }] })
+  assert.deepEqual(manySurrogates.filter(error => error.message === 'must not contain a lone surrogate').map(error => error.path), ['models[0].notes[0]'], 'validateFeed reports only the first lone surrogate')
+  let deepSurrogate = '\ud800'
+  for (let depth = 0; depth < 20000; depth++) deepSurrogate = [deepSurrogate]
+  const deepSurrogateErrors = validateFeed({ ...validFeed(), models: [{ id: 'test-model', notes: deepSurrogate }] })
+  assert(deepSurrogateErrors.some(error => error.message === 'must not contain a lone surrogate' && error.path === `models[0].notes${'[0]'.repeat(20000)}`), 'validateFeed finds a deeply nested lone surrogate without recursion')
+  const wideFeed = { ...validFeed(), models: Array.from({ length: 250000 }, (_, index) => ({ id: `wide-${index}` })) }
+  assert.deepEqual(validateFeed(wideFeed), [], 'validateFeed accepts a feed with 250000 models')
+  const orderFeed = { ...validFeed(), models: [{ id: 'test-model', notes: { a: { x: '\ud800' }, '\ud801': 1 } }] }
+  assert(validateFeed(orderFeed).some(error => error.path === 'models[0].notes.a.x' && error.message === 'must not contain a lone surrogate'), 'validateFeed reports the first lone surrogate in document order')
+  const cyclicFeed = validFeed()
+  cyclicFeed.models[0].self = cyclicFeed.models
+  assert.deepEqual(validateFeed(cyclicFeed).map(error => error.message), ['unknown field'], 'validateFeed terminates on an in-memory cycle')
+  const surrogateDir = strictDir('surrogate')
+  const surrogateFile = path.join(surrogateDir, 'surrogate.json')
+  fs.writeFileSync(surrogateFile, JSON.stringify(surrogateCases[0][0]))
+  assert(fs.readFileSync(surrogateFile, 'utf8').includes('\\ud800'), 'the surrogate fixture keeps the JSON escape')
+  assert.match(loadMessage(surrogateDir), /models\[0\]\.notes: must not contain a lone surrogate/, 'feed loading rejects a lone surrogate escape')
+  const surrogateValidate = run(['validate', surrogateFile])
+  assert.equal(surrogateValidate.code, 2, 'validate rejects a lone surrogate escape')
+  assert.match(surrogateValidate.err, /\$\.models\[0\]\.notes: must not contain a lone surrogate/, 'validate names the lone surrogate path')
+
+  const now = Date.parse('2026-08-18T00:00:00Z')
+  assert.equal(MAX_GENERATED_LEAD_MS, 86400000, 'generated may lead the clock by one day')
+  for (const generated of ['2026-08-19T00:00:00Z', '2026-08-19T05:00:00+05:00', '2026-08-18T00:00:00Z', '2020-01-01T00:00:00Z']) {
+    assert.equal(futureGeneratedProblem({ ...validFeed(), generated }, now), null, `generated ${generated} is within one day of the clock`)
+  }
+  for (const generated of ['2026-08-19T00:00:00.001Z', '2026-08-18T20:00:01-04:00', '2999-01-01T00:00:00Z']) {
+    assert.match(futureGeneratedProblem({ ...validFeed(), generated }, now) ?? '', /more than one day after the current time/, `generated ${generated} is rejected as future`)
+  }
+  const futureDir = strictDir('future')
+  const futureFile = path.join(futureDir, 'future.json')
+  writeJson(futureFile, { ...validFeed(), generated: '2999-01-01T00:00:00Z', policy: { min_notice_days: 60, source: 'https://example.test/policy' } })
+  assert.match(loadMessage(futureDir), /future\.json model test-model: generated: must not be more than one day after the current time/, 'feed loading rejects a future generated')
+  assert.equal(loadMessage(futureDir, { now: Date.parse('2998-12-31T12:00:00Z') }), '', 'feed loading uses the injected clock')
+  const futureValidate = run(['validate', futureFile])
+  assert.equal(futureValidate.code, 2, 'validate rejects a future generated')
+  assert.match(futureValidate.err, /\$\.generated: must not be more than one day after the current time/, 'validate names generated')
+  const futureCheck = run([fixture, '--feeds', futureDir])
+  assert.equal(futureCheck.code, 2, 'check exits 2 on a future generated')
+  assert.match(futureCheck.err, /failed to load feeds.*generated: must not be more than one day/s, 'check names the future generated')
+
+  for (const [label, text] of [['null', 'null\n'], ['array', '[]\n'], ['string', '"feed"\n'], ['number', '1\n']]) {
+    const dir = strictDir(`non-object-${label}`)
+    fs.writeFileSync(path.join(dir, 'feed.json'), text)
+    assert.match(loadMessage(dir), /feed\.json: feed must be a JSON object$/, `feed loading names a ${label} feed as not a JSON object`)
+    const check = run([fixture, '--feeds', dir])
+    assert.equal(check.code, 2, `check exits 2 on a ${label} feed`)
+    assert.match(check.err, /feed must be a JSON object/, `check explains a ${label} feed`)
+    assert.doesNotMatch(check.err, /Cannot read properties/, `check does not leak a TypeError for a ${label} feed`)
+  }
+
+  const strictTree = path.join(tempRoot, 'validate-feeds-strict-tree')
+  for (const directory of ['lib', 'schema']) fs.cpSync(path.join(root, directory), path.join(strictTree, directory), { recursive: true })
+  fs.mkdirSync(path.join(strictTree, 'scripts'))
+  fs.copyFileSync(path.join(root, 'scripts/validate-feeds.mjs'), path.join(strictTree, 'scripts/validate-feeds.mjs'))
+  fs.mkdirSync(path.join(strictTree, 'feeds'))
+  fs.copyFileSync(duplicateFeedFile, path.join(strictTree, 'feeds/duplicate.json'))
+  const duplicateScript = spawnSync(process.execPath, [path.join(strictTree, 'scripts/validate-feeds.mjs')], { encoding: 'utf8' })
+  assert.equal(duplicateScript.status, 1, 'validate-feeds fails on a repeated key')
+  assert.match(duplicateScript.stderr, /duplicate\.json model dup-model: models\[0\]\.shutdown: is a duplicate key/, 'validate-feeds names the repeated key')
 } finally {
   fs.rmSync(tempRoot, { recursive: true, force: true })
 }

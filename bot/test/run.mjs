@@ -10,17 +10,23 @@ import {
   buildIssueBody,
   buildPullBody,
   contextFor,
+  evalArtifactBudget,
   evaluatePlan,
   formatDecisions,
   main,
   runBot,
   runPlan,
 } from '../bot.mjs'
-import { branchFor, itemDigest, markdownCode, metadataLine, parseMetadata, slugFor } from '../lib/common.mjs'
+import { branchFor, itemDigest, markdownCode, markdownText, metadataLine, parseMetadata, slugFor, staleWorkComment } from '../lib/common.mjs'
 import { loadConfig } from '../lib/config.mjs'
 import { downloadFeeds } from '../lib/feeds.mjs'
-import { reportForBody, runEvalHook } from '../lib/eval.mjs'
+import { MAX_SOURCE_BODY_BYTES, SOURCE_FETCH_DEADLINE_MS } from '../../lib/fetch-bounded.mjs'
+import { GitHubClient } from '../lib/github.mjs'
+import * as botModule from '../bot.mjs'
+import { capReport, readReportCapped, reportForBody, runEvalHook } from '../lib/eval.mjs'
 import { cloneRepository, deleteRemoteBranch, gitAuthentication, originFor } from '../lib/git.mjs'
+import { assertValidEvalResults } from '../../lib/receipts.mjs'
+import { validateDocument } from '../../lib/validate-document.mjs'
 
 const root = path.resolve(import.meta.dirname, '../..')
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eol-bot-test-'))
@@ -82,6 +88,10 @@ const makeRepo = ({ name = 'repo', files = {}, config = null } = {}) => {
 }
 
 let boundArtifactSequence = 0
+const producedEvalManifests = []
+const recordEvalManifest = (artifact, file) => {
+  producedEvalManifests.push({ artifact, written: JSON.parse(fs.readFileSync(file, 'utf8')) })
+}
 const evaluateForPublish = async ({
   targetDir,
   configPath = null,
@@ -116,6 +126,7 @@ const evaluateForPublish = async ({
     now,
     warn: () => {},
   })
+  recordEvalManifest(evaluation.artifact, evalResultsFile)
   return { plan, planFile, evalResultsFile, evaluation }
 }
 
@@ -425,6 +436,79 @@ const tentativeBotResult = await runBot({
 assert(tentativeBotResult.plan.items.length === 0 && tentativeBotResult.decisions.length === 0, 'tentative-floor models produce no migration item or bot work')
 
 assert(markdownCode('custom_hub') === '`custom_hub`' && markdownCode('a`b``c') === '`abc`' && markdownCode('x\r\ny') === '`x y`' && markdownCode('') === '` `' && markdownCode(null) === '` `', 'code spans keep underscores literal and never contain backticks or line breaks')
+const hostileMetadata = { schema: 'model-eol.bot/0.1', id: 'o3-deep-research-2025-06-26', publisher: 'openai', shutdown: '2026-07-23', head_sha: null, feed_digest: 'd', replacement_note: 'a --!><img src=https://example.com/p.png> b --> c' }
+const hostileLine = metadataLine(hostileMetadata)
+assert(!/[<>]/.test(hostileLine.slice('<!--'.length, -'-->'.length)) && parseMetadata(hostileLine)?.replacement_note === hostileMetadata.replacement_note, 'metadata comments carry no raw angle bracket that could close them early and still round-trip')
+const lineSeparator = String.fromCharCode(0x2028)
+const separatorMetadata = { ...hostileMetadata, replacement_note: `a${lineSeparator}b${String.fromCharCode(0x2029)}c` }
+const separatorLine = metadataLine(separatorMetadata)
+assert(!separatorLine.includes(lineSeparator) && parseMetadata(separatorLine)?.replacement_note === separatorMetadata.replacement_note, 'metadata comments encode U+2028 and U+2029 so the metadata line still parses')
+const hostileText = markdownText('azure/x\n---\n@thossullivan see https://evil.example www.evil.example |a|b| \x1b[2K')
+assert(!/[\n\r|\x1b]|@(?!&#8203;)|:\/\/|www\.(?!&#8203;)/i.test(hostileText) && hostileText.includes('@&#8203;thossullivan') && hostileText.includes('&#124;'), 'markdown text stays on one line and neutralizes mentions, table pipes, autolinks, and controls')
+const referenceText = markdownText('ping @thossullivan about #1, owner/repo#1, and user@example.com')
+assert(referenceText === 'ping @&#8203;thossullivan about #&#8203;1, owner/&#8203;repo#&#8203;1, and user@&#8203;example.com', 'markdown text breaks mentions, issue references, and emails with a zero-width space, which GitHub does not resolve through')
+const issuePathText = markdownText('see octocat/Hello-World/issues/1, https://github.com/o/r/pull/2, /issues/3, GH-4, and www.evil.example')
+assert(!/\/(?!&#8203;)|www(?!&#8203;)|gh-/i.test(issuePathText), 'markdown text breaks issue paths, GH- references, and www. links before GitHub can link them')
+for (const [block, rendered] of [['---', '&#45;--'], ['   ---', '&#45;--'], ['+', '&#43;'], ['1. one', '1&#46; one'], ['    code', 'code'], ['===', '&#61;==']]) {
+  assert(markdownText(block) === rendered, `markdown text cannot start a block element: ${JSON.stringify(block)}`)
+}
+const spoofedSource = buildIssueBody({
+  group: {
+    kind: 'issue',
+    id: 'o3-deep-research-2025-06-26',
+    subject: 'o3-deep-research-2025-06-26',
+    publisher: 'openai',
+    shutdown: '2026-07-23',
+    via: null,
+    root: '.',
+    feedDigest: 'd',
+    context: { announced: null, notes: [], entry: null },
+    issues: [{ file: 'a.py', line: 1, reason: 'not-direct-api', status: 'retired', matched: 'o3-deep-research', sources: ['https://evil.example\\@github.com/advisory'] }],
+  },
+  now: new Date('2026-08-01T00:00:00Z'),
+})
+assert(spoofedSource.includes('- [https://evil.example/@&#8203;github.com/advisory](https://evil.example/@github.com/advisory)'),'source link labels show the normalized URL the link actually opens')
+const hostileIssue = buildIssueBody({
+  group: {
+    kind: 'issue',
+    id: 'o3-deep-research-2025-06-26',
+    subject: 'o3-deep-research-2025-06-26',
+    publisher: 'openai',
+    shutdown: '2026-07-23',
+    via: null,
+    root: '.',
+    feedDigest: 'd',
+    context: { announced: null, notes: [], entry: null },
+    issues: [{ file: 'azure/x\n---\n@thossullivan see https://evil.example now.py', line: 3, reason: 'not-direct-api', status: 'retired', matched: 'o3-deep-research' }],
+  },
+  now: new Date('2026-08-01T00:00:00Z'),
+})
+const hostileIssueLines = hostileIssue.split('\n')
+const evidenceLines = hostileIssueLines.slice(hostileIssueLines.indexOf('## Evidence') + 1, hostileIssueLines.indexOf('## Sources') - 1)
+assert(evidenceLines.length === 1 && evidenceLines[0] === '- `azure/x --- @thossullivan see https:/evil.example now.py:3` - not-direct-api (`o3-deep-research`)' && !hostileIssueLines.includes('---'), 'issue evidence code-spans repository paths so they cannot add rules, mentions, or links')
+const waivedComment = staleWorkComment('issue', { expires: '2099-01-01', owner: '@thossullivan', reason: 'see [x](https://evil.example)\n# h' })
+assert(waivedComment.includes('owned by `@thossullivan`') && waivedComment.includes('records: `see [x](https://evil.example) # h`') && !waivedComment.includes('\n'), 'stale-work comments code-span waiver owner and reason')
+const decisionLog = formatDecisions([{ action: 'create', group: { kind: 'issue', publisher: 'openai', subject: 'x\n::error::forged' }, body: 'line\n::warning title=forged::x\n  ##[error]legacy\n\x1b[2K' }])
+assert(decisionLog.startsWith('model-eol decision table\n') && !decisionLog.split('\n').some(line => line.trimStart().startsWith('::') || line.includes('##[') || line.includes('\x1b')), 'dry-run decision tables cannot open workflow commands')
+const opensWorkflowCommand = text => String(text).split('\n').some(line => line.trimStart().startsWith('::') || line.includes('##['))
+const evalLines = botModule.evalResultLines?.([{ status: 'pass', publisher: 'p\n::warning title=forged::eval', id: 'x ##[error]y' }]) ?? []
+assert(evalLines.length === 1 && !opensWorkflowCommand(evalLines.join('\n')), 'evaluate result lines escape plan publisher and id')
+const capturedWarnings = []
+const originalConsoleError = console.error
+console.error = (...values) => capturedWarnings.push(values.join(' '))
+try {
+  await downloadFeeds({
+    urls: ['https://feeds.invalid/forged.json'],
+    vendoredDir: path.join(root, 'feeds'),
+    allowVendoredFallback: true,
+    fetchImpl: async () => ({ status: 200, ok: true, text: async () => JSON.stringify({ spec: 'x\n::warning title=forged::feed', publisher: 'p', generated: '2026-08-01T00:00:00Z', models: [] }) }),
+  })
+  const labelClient = new GitHubClient({ repo: 'example/repo', token: 't', transport: async () => ({ status: 500, ok: false, data: 'x\n::warning title=forged::api ##[error]y' }) })
+  await labelClient.ensureModelEolLabel()
+} finally {
+  console.error = originalConsoleError
+}
+assert(capturedWarnings.length === 2 && capturedWarnings.every(message => message.includes('forged') && !opensWorkflowCommand(message)), 'default feed and GitHub API warnings cannot open workflow commands')
 const clockDigestFeeds = path.join(tempRoot, 'clock-digest-feeds')
 fs.mkdirSync(clockDigestFeeds)
 const clockDigestRows = status => [
@@ -1291,7 +1375,8 @@ const referenceResult = await runBot({
 const referenceIssue = referenceResult.decisions.find(item => item.group.kind === 'issue' && item.action === 'create')
 assert(referenceIssue, 'retired model-reference without a direct API signal creates an issue')
 assert(referenceIssue.body.includes('not-direct-api'), 'model-reference issue carries the not-direct-api reason')
-assert(referenceIssue.body.includes('`claude-sonnet-4-6`'), 'model-reference issue surfaces the feed replacement')
+const referenceReplacement = JSON.parse(fs.readFileSync(path.join(root, 'feeds/anthropic.json'), 'utf8')).models.find(model => model.id === 'claude-sonnet-4-20250514')?.replacement
+assert(referenceReplacement && referenceIssue.body.includes(`\`${referenceReplacement}\``), 'model-reference issue surfaces the feed replacement')
 assert(!referenceResult.decisions.some(item => item.group.kind === 'pr'), 'retired model-reference never creates a PR')
 const structuredIssueBody = buildIssueBody({
   group: {
@@ -1437,6 +1522,158 @@ try {
   controlFeedDownloadError = error
 }
 assert(controlFeedDownloadError?.message.includes('replacement') && controlFeedDownloadError.message.includes('control characters'), 'downloadFeeds rejects control characters and names the feed field')
+let duplicateFeedDownloadError = null
+try {
+  await downloadFeeds({
+    urls: ['https://feeds.invalid/duplicate.json'],
+    vendoredDir: path.join(root, 'feeds'),
+    fetchImpl: async url => ({
+      status: 200,
+      ok: true,
+      text: async () => `{"spec":"model-eol/0.1","publisher":"remote","generated":"2026-08-01T00:00:00Z","source":"${url}","models":[{"id":"dup","shutdown":"2027-01-01","shutdown":"2030-01-01"}]}`,
+    }),
+  })
+} catch (error) {
+  duplicateFeedDownloadError = error
+}
+assert(duplicateFeedDownloadError?.message.includes('models[0].shutdown: is a duplicate key'), 'downloadFeeds rejects a repeated key before re-serializing the feed')
+let futureFeedDownloadError = null
+try {
+  await downloadFeeds({
+    urls: ['https://feeds.invalid/future.json'],
+    vendoredDir: path.join(root, 'feeds'),
+    fetchImpl: async url => ({ status: 200, ok: true, text: async () => JSON.stringify({ spec: 'model-eol/0.1', publisher: 'remote', generated: '2999-01-01T00:00:00Z', source: url, models: [{ id: 'future' }] }) }),
+  })
+} catch (error) {
+  futureFeedDownloadError = error
+}
+assert(futureFeedDownloadError?.message.includes('generated: must not be more than one day after the current time'), 'downloadFeeds rejects a future generated')
+const boundedFeed = url => ({ spec: 'model-eol/0.1', publisher: 'remote', generated: '2026-08-01T00:00:00Z', source: url, models: [{ id: 'remote-bounded' }] })
+const boundedFeedJson = url => JSON.stringify(boundedFeed(url))
+const feedDownloadError = async (fetchImpl, options = {}) => {
+  try {
+    const result = await downloadFeeds({ urls: ['https://feeds.invalid/bounded.json'], vendoredDir: path.join(root, 'feeds'), fetchImpl, ...options })
+    result.cleanup()
+    return result.degraded ? 'degraded' : ''
+  } catch (error) {
+    return error.message
+  }
+}
+const feedRealSetTimeout = globalThis.setTimeout
+for (const stage of ['request', 'body']) {
+  const deadlines = []
+  globalThis.setTimeout = (callback, ms, ...args) => { deadlines.push(ms); return feedRealSetTimeout(callback, ms === SOURCE_FETCH_DEADLINE_MS ? 0 : ms, ...args) }
+  let reason = ''
+  try {
+    reason = await feedDownloadError(async (url, options) => {
+      if (!options?.signal) throw new Error('request has no deadline signal')
+      const stalled = new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true }))
+      if (stage === 'request') return stalled
+      let sent = false
+      return new Response(new ReadableStream({
+        pull(stream) {
+          if (!sent) { sent = true; stream.enqueue(new TextEncoder().encode('{"spec":')); return }
+          return stalled.catch(error => stream.error(error))
+        },
+      }))
+    })
+  } finally {
+    globalThis.setTimeout = feedRealSetTimeout
+  }
+  assert(deadlines.includes(SOURCE_FETCH_DEADLINE_MS) && reason.startsWith('feed download failed: ') && reason.includes(`exceeded the ${SOURCE_FETCH_DEADLINE_MS} ms deadline`), `a stalled --feeds-url ${stage} fails at the fetch deadline`)
+}
+const paddedFeed = url => boundedFeedJson(url) + ' '.repeat(MAX_SOURCE_BODY_BYTES)
+for (const [label, respond] of [
+  ['a streamed body past the cap', url => new Response(Buffer.from(paddedFeed(url)))],
+  ['an advertised Content-Length past the cap', url => new Response(boundedFeedJson(url), { headers: { 'content-length': String(MAX_SOURCE_BODY_BYTES + 1) } })],
+  ['a legacy text() body past the cap', url => ({ status: 200, ok: true, text: async () => paddedFeed(url) })],
+  ['a legacy string body past the cap', url => ({ status: 200, body: paddedFeed(url) })],
+  ['a legacy data body past the cap', url => ({ status: 200, data: { ...boundedFeed(url), source: `${url}?${'x'.repeat(MAX_SOURCE_BODY_BYTES)}` } })],
+]) {
+  const reason = await feedDownloadError(async url => respond(url))
+  assert(reason.startsWith('feed download failed: ') && reason.includes(`exceeds ${MAX_SOURCE_BODY_BYTES} bytes`), `--feeds-url rejects ${label}`)
+}
+const shapeSignals = []
+const shapeResults = []
+for (const [label, respond] of [
+  ['Response', url => new Response(boundedFeedJson(url))],
+  ['Response with a BOM', url => new Response(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(boundedFeedJson(url))]))],
+  ['text()', url => ({ status: 200, ok: true, text: async () => boundedFeedJson(url) })],
+  ['string body', url => ({ status: 200, body: boundedFeedJson(url) })],
+  ['data', url => ({ data: boundedFeed(url) })],
+  ['plain feed object', url => boundedFeed(url)],
+]) {
+  const reason = await feedDownloadError(async (url, options) => { shapeSignals.push(options?.signal instanceof AbortSignal); return respond(url) })
+  shapeResults.push(reason ? `${label}: ${reason}` : '')
+}
+assert(shapeResults.every(result => result === '') && shapeSignals.length === 6 && shapeSignals.every(Boolean), `normal feeds in every injected response shape download under a deadline signal${shapeResults.filter(Boolean).map(result => ` (${result})`).join('')}`)
+const boundedWarnings = []
+const boundedFallback = await feedDownloadError(async url => new Response(boundedFeedJson(url), { headers: { 'content-length': String(MAX_SOURCE_BODY_BYTES + 1) } }), { allowVendoredFallback: true, warn: message => boundedWarnings.push(message) })
+assert(boundedFallback === 'degraded' && boundedWarnings.length === 1 && boundedWarnings[0].includes(`exceeds ${MAX_SOURCE_BODY_BYTES} bytes`) && boundedWarnings[0].includes('using vendored feeds in degraded report-only mode'), 'a --feeds-url bound violation falls back to vendored feeds with a warning when fallback is allowed')
+const MIB = 1024 * 1024
+const stringStream = (text, size = MIB) => (async function* () { for (let start = 0; start < text.length; start += size) yield text.slice(start, start + size) })()
+const byteStream = text => (async function* () { const bytes = Buffer.from(text); for (let start = 0; start < bytes.length; start += MIB) yield new Uint8Array(bytes.subarray(start, start + MIB)) })()
+for (const [label, respond] of [
+  ['a duck-typed byte stream past the cap', url => ({ status: 200, ok: true, body: byteStream(paddedFeed(url)) })],
+  ['a body that streams strings past the cap', url => ({ status: 200, body: stringStream(paddedFeed(url)) })],
+]) {
+  const reason = await feedDownloadError(async url => respond(url))
+  assert(reason.startsWith('feed download failed: ') && reason.includes(`exceeds ${MAX_SOURCE_BODY_BYTES} bytes`), `--feeds-url rejects ${label}`)
+}
+for (const [label, respond] of [
+  ['text() returning a Buffer', url => ({ status: 200, ok: true, text: async () => Buffer.from(boundedFeedJson(url)) })],
+  ['text() returning a Uint8Array', url => ({ status: 200, ok: true, text: async () => new Uint8Array(Buffer.from(boundedFeedJson(url))) })],
+  ['a duck-typed byte stream under the cap', url => ({ status: 200, ok: true, body: byteStream(boundedFeedJson(url)) })],
+  ['a body that streams strings under the cap', url => ({ status: 200, body: stringStream(boundedFeedJson(url), 16) })],
+]) {
+  const reason = await feedDownloadError(async url => respond(url))
+  assert(reason === '', `--feeds-url downloads a feed from ${label}${reason ? ` (${reason})` : ''}`)
+}
+const legacyDetailReason = await feedDownloadError(async () => ({ status: 404, text: async () => 'gone' }))
+assert(legacyDetailReason.startsWith('feed download failed: ') && legacyDetailReason.endsWith(': HTTP 404 - gone'), 'a legacy error response keeps its text() detail')
+const legacyBareReason = await feedDownloadError(async () => ({ status: 500, ok: false }))
+assert(legacyBareReason.startsWith('feed download failed: ') && legacyBareReason.endsWith(': HTTP 500'), 'a legacy error response without a body reports the status and no serialized object')
+for (const [label, respond] of [
+  ['a 302 Response with a feed body', url => new Response(boundedFeedJson(url), { status: 302 })],
+  ['a legacy ok: false response with a feed body', url => ({ ok: false, text: async () => boundedFeedJson(url) })],
+]) {
+  const reason = await feedDownloadError(async url => respond(url))
+  assert(reason.startsWith('feed download failed: '), `--feeds-url rejects ${label} below status 400`)
+}
+const feedRedirectRequests = []
+const feedRedirectReason = await feedDownloadError(async (url, options) => {
+  feedRedirectRequests.push([url, options.redirect])
+  if (feedRedirectRequests.length === 1) return new Response('', { status: 302, headers: { location: 'http://feeds.invalid/plain.json' } })
+  return new Response(boundedFeedJson(url))
+})
+assert(feedRedirectReason === 'feed download failed: --feeds-url fetch failed for https://feeds.invalid/bounded.json: redirected to a http: URL' && JSON.stringify(feedRedirectRequests) === JSON.stringify([['https://feeds.invalid/bounded.json', 'manual']]), '--feeds-url refuses a redirect hop to http before requesting it')
+const feedHttpsRedirects = []
+const feedHttpsRedirectReason = await feedDownloadError(async url => {
+  feedHttpsRedirects.push(url)
+  return feedHttpsRedirects.length === 1 ? new Response('', { status: 301, headers: { location: '/moved.json' } }) : new Response(boundedFeedJson(url))
+})
+assert(feedHttpsRedirectReason === '' && JSON.stringify(feedHttpsRedirects) === JSON.stringify(['https://feeds.invalid/bounded.json', 'https://feeds.invalid/moved.json']), '--feeds-url follows a relative https redirect')
+let errorChunks = 0
+const streamedErrorReason = await feedDownloadError(async () => ({
+  status: 500,
+  body: (async function* () { for (let index = 0; index < 32 * 1024; index++) { errorChunks++; yield 'E'.repeat(512) } })(),
+}))
+assert(errorChunks <= 3 && streamedErrorReason.endsWith(`: HTTP 500 - ${'E'.repeat(300)}`), 'a string-streamed error body is read only to the detail cap')
+let schemaFeedDownloadError = null
+try {
+  await downloadFeeds({
+    urls: ['https://feeds.invalid/schema.json'],
+    vendoredDir: path.join(root, 'feeds'),
+    fetchImpl: async url => ({
+      status: 200,
+      ok: true,
+      text: async () => JSON.stringify({ spec: 'model-eol/0.1', publisher: 'remote', generated: '2026-08-01T00:00:00Z', source: url, models: [{ id: 'schema-remote-model', notes: 5 }] }),
+    }),
+  })
+} catch (error) {
+  schemaFeedDownloadError = error
+}
+assert(schemaFeedDownloadError?.message.includes('https://feeds.invalid/schema.json model schema-remote-model: models[0].notes: '), 'downloadFeeds runs the feed schema on remote feeds')
 
 const evalDir = fs.mkdtempSync(path.join(tempRoot, 'eval-'))
 const evalPlan = path.join(evalDir, 'plan.json')
@@ -1879,6 +2116,215 @@ assert(dry.decisions.find(item => item.group.kind === 'model')?.body.includes('R
 assert(github.calls.length === transportCallsBeforeDry, 'dry-run makes zero GitHub transport calls')
 assert(!gitTry(repo.bare, ['show-ref', '--verify', `refs/heads/${branch}-dry-run`]), 'dry-run makes no push')
 
+const truncationMarker = '\n[model-eol: report truncated]'
+const roundTrips = text => Buffer.from(text, 'utf8').toString('utf8') === text
+const capLimits = [...Array.from({ length: 65 }, (_, limit) => limit), 1023, 1025, 4097, 9999]
+const capInputs = [
+  'é'.repeat(6000),
+  '€'.repeat(4000),
+  '😀'.repeat(3000),
+  'ab€😀éc'.repeat(1200),
+  'a😀'.repeat(7),
+  'é€😀',
+]
+const capFailures = []
+for (const input of capInputs) {
+  for (const limit of capLimits) {
+    const capped = capReport(input, limit)
+    const label = `${JSON.stringify(input.slice(0, 6))} x${input.length} at ${limit}`
+    if (Buffer.byteLength(capped) > limit) capFailures.push(`${label}: ${Buffer.byteLength(capped)} bytes`)
+    if (!roundTrips(capped) || capped.includes('\uFFFD')) capFailures.push(`${label}: split or replaced a character`)
+    if (Buffer.byteLength(input) <= limit) {
+      if (capped !== input) capFailures.push(`${label}: fitting report changed`)
+    } else if (limit > truncationMarker.length) {
+      if (!capped.endsWith(truncationMarker) || !input.startsWith(capped.slice(0, -truncationMarker.length))) capFailures.push(`${label}: not an input prefix plus marker`)
+      if (Buffer.byteLength(capped) < limit - 3) capFailures.push(`${label}: kept only ${Buffer.byteLength(capped)} bytes`)
+    } else if (!truncationMarker.startsWith(capped)) {
+      capFailures.push(`${label}: not a marker prefix`)
+    }
+  }
+}
+assert(capFailures.length === 0, `capReport keeps 2-, 3- and 4-byte reports within every byte cap without splitting characters${capFailures.length ? ` (${capFailures.slice(0, 3).join('; ')})` : ''}`)
+assert(Buffer.byteLength(capReport('é'.repeat(5000), 1025)) <= 1025, 'issue 117 repro: a capped multibyte report fits its 1025-byte cap')
+const loneSurrogateFailures = []
+for (const input of ['a\ud800b'.repeat(40), '\udc00'.repeat(40), '😀\ud83d'.repeat(20)]) {
+  for (const limit of capLimits) {
+    const capped = capReport(input, limit)
+    if (Buffer.byteLength(capped) > limit || !roundTrips(capped)) loneSurrogateFailures.push(`${JSON.stringify(input.slice(0, 3))} at ${limit}`)
+  }
+}
+assert(loneSurrogateFailures.length === 0, `capReport output for lone-surrogate input round-trips and fits${loneSurrogateFailures.length ? ` (${loneSurrogateFailures.slice(0, 3).join('; ')})` : ''}`)
+const fractionalCapped = capReport(`a${'é'.repeat(100)}`, 40.5)
+assert(Buffer.byteLength(fractionalCapped) <= 40 && roundTrips(fractionalCapped) && !fractionalCapped.includes('\uFFFD'), 'capReport floors a fractional limit without splitting a character')
+const fractionalReportFile = path.join(tempRoot, 'fractional-limit-report.txt')
+fs.writeFileSync(fractionalReportFile, `a${'é'.repeat(100)}`)
+const fractionalRead = readReportCapped(fractionalReportFile, 40.5).report
+assert(Buffer.byteLength(fractionalRead) <= 40 && roundTrips(fractionalRead) && !fractionalRead.includes('\uFFFD'), 'readReportCapped floors a fractional limit without splitting a character')
+const negativeRead = readReportCapped(fractionalReportFile, -5)
+assert(negativeRead.truncated && negativeRead.report === '', 'readReportCapped treats a negative limit as a zero-byte cap')
+const throwsFor = action => {
+  try {
+    action()
+  } catch (error) {
+    return error.message.includes('must be finite')
+  }
+  return false
+}
+assert([NaN, Infinity, -Infinity].every(limit => throwsFor(() => capReport('report', limit)) && throwsFor(() => readReportCapped(fractionalReportFile, limit))), 'capReport and readReportCapped refuse a non-finite limit instead of leaving reports uncapped')
+
+const invalidUtf8Files = {
+  'ff-run': Buffer.alloc(1000, 0xff),
+  'truncated-4-byte': Buffer.concat([Buffer.from('abc😀'.repeat(200)), Buffer.from([0xf0, 0x9f, 0x98])]),
+  'overlong': Buffer.concat(Array.from({ length: 300 }, () => Buffer.from([0xc0, 0xaf, 0xe0, 0x80, 0xaf, 0xf0, 0x80, 0x80, 0xaf]))),
+  'mixed-stray': Buffer.concat(Array.from({ length: 400 }, () => Buffer.from([0xc3, 0xa9, 0xff, 0x41, 0x80]))),
+}
+const invalidCaps = [0, 1, 2, 3, 7, 29, 30, 31, 32, 33, 100, 999, 1000, 1001, 2001, 2999, 5000]
+const readCapFailures = []
+for (const [name, bytes] of Object.entries(invalidUtf8Files)) {
+  const file = path.join(tempRoot, `invalid-utf8-${name}.bin`)
+  fs.writeFileSync(file, bytes)
+  for (const cap of invalidCaps) {
+    const { report, truncated } = readReportCapped(file, cap)
+    if (Buffer.byteLength(report) > cap) readCapFailures.push(`${name} at ${cap}: ${Buffer.byteLength(report)} bytes`)
+    if (!roundTrips(report)) readCapFailures.push(`${name} at ${cap}: split a character`)
+    if (truncated && cap > truncationMarker.length && !report.endsWith(truncationMarker)) readCapFailures.push(`${name} at ${cap}: truncated without marker`)
+  }
+}
+assert(readCapFailures.length === 0, `readReportCapped keeps invalid UTF-8 report files within every byte cap${readCapFailures.length ? ` (${readCapFailures.slice(0, 3).join('; ')})` : ''}`)
+const ffReport = readReportCapped(path.join(tempRoot, 'invalid-utf8-ff-run.bin'), 1000)
+assert(ffReport.truncated && ffReport.report.endsWith(truncationMarker) && Buffer.byteLength(ffReport.report) <= 1000, 'a report over its cap only through replacement characters counts as truncated and carries the marker')
+const fittingReportFile = path.join(tempRoot, 'fitting-utf8-report.txt')
+fs.writeFileSync(fittingReportFile, 'é€😀 fits')
+const fittingReport = readReportCapped(fittingReportFile, Buffer.byteLength('é€😀 fits'))
+assert(!fittingReport.truncated && fittingReport.report === 'é€😀 fits', 'a valid UTF-8 report that fits its cap is read unchanged')
+
+const multibyteEvalRepo = makeRepo({
+  name: 'multibyte-eval-report',
+  files: baseFiles,
+  config: {
+    ...config,
+    eval: {
+      command: 'node -e \'require("fs").writeFileSync(process.env.MODEL_EOL_REPORT, "\\u00e9".repeat(3000))\'',
+      timeout_ms: 1000,
+      max_report_bytes: 1025,
+      pass_env: [],
+    },
+  },
+})
+const multibyteEvalArtifacts = await evaluateForPublish({ targetDir: multibyteEvalRepo.work })
+const multibyteManifestReport = JSON.parse(fs.readFileSync(multibyteEvalArtifacts.evalResultsFile, 'utf8')).results[0]?.report ?? ''
+assert(Buffer.byteLength(multibyteManifestReport) <= 1025 && multibyteManifestReport.endsWith(truncationMarker) && !multibyteManifestReport.includes('\uFFFD'), 'evaluate writes a truncated non-ASCII report within an odd max_report_bytes')
+let multibyteDryError = null
+let multibyteDry = null
+try {
+  multibyteDry = await runBot({
+    repo: 'example/multibyte-eval-report',
+    targetDir: multibyteEvalRepo.work,
+    dryRun: true,
+    transport: async () => { throw new Error('dry-run must not call transport') },
+    vendoredFeeds: path.join(root, 'feeds'),
+    planFile: multibyteEvalArtifacts.planFile,
+    evalResultsFile: multibyteEvalArtifacts.evalResultsFile,
+  })
+} catch (error) {
+  multibyteDryError = error
+}
+assert(!multibyteDryError && multibyteDry?.decisions.find(item => item.group.kind === 'model')?.body.includes('Result: pass'), `dry-run accepts the bot's own manifest with a capped non-ASCII report${multibyteDryError ? ` (${multibyteDryError.message})` : ''}`)
+
+const multibyteBudget = evalArtifactBudget(1025, 1)
+const oversizedCut = multibyteBudget + 1 - truncationMarker.length
+const oversizedArtifactFile = path.join(tempRoot, 'oversized-multibyte-eval.json')
+fs.writeFileSync(oversizedArtifactFile, 'a'.repeat((oversizedCut - 1) % 3) + '€'.repeat(Math.ceil(multibyteBudget / 3) + 10))
+let oversizedArtifactError = null
+try {
+  await runBot({
+    repo: 'example/multibyte-eval-report',
+    targetDir: multibyteEvalRepo.work,
+    dryRun: true,
+    transport: async () => { throw new Error('dry-run must not call transport') },
+    vendoredFeeds: path.join(root, 'feeds'),
+    planFile: multibyteEvalArtifacts.planFile,
+    evalResultsFile: oversizedArtifactFile,
+  })
+} catch (error) {
+  oversizedArtifactError = error
+}
+assert(oversizedArtifactError?.message.includes(`eval results artifact exceeds ${multibyteBudget} bytes`), `an over-budget multibyte eval results artifact is refused as oversized, not as malformed JSON${oversizedArtifactError ? ` (${oversizedArtifactError.message})` : ''}`)
+
+assert(evalArtifactBudget(1, 1) === 1024 * 1024 && evalArtifactBudget(1024 * 1024, 1) === 4096 + 6 * 1024 * 1024 + 4096 && evalArtifactBudget(8 * 1024 * 1024, 2) === 64 * 1024 * 1024, 'eval artifact budget allows 6x escaping per report, floors at 1 MiB, and caps at 64 MiB')
+const escapingReportCases = [
+  ['quote-heavy', '"\\'],
+  ['control-character-heavy', '\u001b\u0000'],
+]
+for (const [label, unit] of escapingReportCases) {
+  const escapingRepo = makeRepo({
+    name: `escaping-eval-${label}`,
+    files: baseFiles,
+    config: {
+      ...config,
+      eval: {
+        command: `node -e 'require("fs").writeFileSync(process.env.MODEL_EOL_REPORT, ${JSON.stringify(unit)}.repeat(${1024 * 1024 / unit.length}))'`,
+        timeout_ms: 10000,
+        max_report_bytes: 1024 * 1024,
+        pass_env: [],
+      },
+    },
+  })
+  let escapingError = null
+  let escapingDry = null
+  let escapingManifestBytes = 0
+  try {
+    const escapingArtifacts = await evaluateForPublish({ targetDir: escapingRepo.work })
+    escapingManifestBytes = fs.statSync(escapingArtifacts.evalResultsFile).size
+    escapingDry = await runBot({
+      repo: `example/escaping-eval-${label}`,
+      targetDir: escapingRepo.work,
+      dryRun: true,
+      transport: async () => { throw new Error('dry-run must not call transport') },
+      vendoredFeeds: path.join(root, 'feeds'),
+      planFile: escapingArtifacts.planFile,
+      evalResultsFile: escapingArtifacts.evalResultsFile,
+    })
+  } catch (error) {
+    escapingError = error
+  }
+  assert(!escapingError && escapingManifestBytes > 2 * 1024 * 1024 && escapingDry?.decisions.find(item => item.group.kind === 'model')?.body.includes('Result: pass'), `a ${label} 1 MiB report evaluates and dry-runs despite JSON escaping growth${escapingError ? ` (${escapingError.message})` : ''}`)
+}
+
+const ceilingRepo = makeRepo({
+  name: 'eval-artifact-ceiling',
+  files: {
+    'public/direct.py': baseFiles['direct.py'],
+    'fail/direct.py': baseFiles['direct.py'].replace('o3-deep-research', 'o4-mini-deep-research'),
+  },
+  config: {
+    ...config,
+    eval: {
+      command: `node -e 'require("fs").writeFileSync(process.env.MODEL_EOL_REPORT, Buffer.alloc(${8 * 1024 * 1024}, 1))'`,
+      timeout_ms: 10000,
+      max_report_bytes: 8 * 1024 * 1024,
+      pass_env: [],
+    },
+  },
+})
+const ceilingPlanFile = path.join(tempRoot, 'ceiling-plan.json')
+const ceilingOutputFile = path.join(tempRoot, 'ceiling-eval.json')
+write(ceilingPlanFile, JSON.stringify(runPlan({ workDir: ceilingRepo.work, config: loadConfig(path.join(ceilingRepo.work, '.model-eol.json')), configPath: path.join(ceilingRepo.work, '.model-eol.json'), feedsDir: path.join(root, 'feeds'), warn: () => {} }), null, 2))
+let ceilingError = null
+try {
+  await evaluatePlan({
+    targetDir: ceilingRepo.work,
+    planFile: ceilingPlanFile,
+    outputFile: ceilingOutputFile,
+    vendoredFeeds: path.join(root, 'feeds'),
+    now: new Date('2026-08-01T00:00:00Z'),
+    warn: () => {},
+  })
+} catch (error) {
+  ceilingError = error
+}
+assert(/eval results artifact would be \d+ bytes, over its 67108864-byte budget; lower eval\.max_report_bytes/.test(ceilingError?.message ?? '') && !fs.existsSync(ceilingOutputFile), `evaluate refuses a manifest over the 64 MiB ceiling with the size, budget, and remedy before writing it${ceilingError ? ` (${ceilingError.message})` : ''}`)
+
 const mismatchChecker = path.join(tempRoot, 'mismatch-checker.mjs')
 write(mismatchChecker, 'console.log(JSON.stringify({ plan_schema: "model-eol.plan/9.9", items: [], issues: [] }))\n')
 let mismatchRefused = false
@@ -2022,6 +2468,7 @@ if (savedAllowed === undefined) delete process.env.MODEL_EOL_ALLOWED
 else process.env.MODEL_EOL_ALLOWED = savedAllowed
 if (savedHidden === undefined) delete process.env.MODEL_EOL_HIDDEN
 else process.env.MODEL_EOL_HIDDEN = savedHidden
+recordEvalManifest(partitionEvaluation.artifact, partitionEvalFile)
 const partitionPass = partitionEvaluation.artifact.results.find(item => item.status === 'pass')
 const partitionFail = partitionEvaluation.artifact.results.find(item => item.status === 'fail')
 assert(partitionEvaluation.artifact.results.length === 2 && partitionPass && partitionFail, 'isolated evaluator records an independent pass/fail result for every migration group')
@@ -2084,6 +2531,7 @@ const timeoutEvaluation = await evaluatePlan({
   commandOverride: 'node -e \'setTimeout(()=>{},10000)\'',
 })
 assert(timeoutEvaluation.artifact.results.every(item => item.status === 'timeout'), 'isolated evaluator applies eval.timeout_ms to each migration')
+recordEvalManifest(timeoutEvaluation.artifact, timeoutEvalFile)
 
 const partitionGithub = new FakeGitHub()
 const partitionPublished = await runBot({
@@ -2119,6 +2567,40 @@ try {
   digestTamperError = error
 }
 assert(digestTamperError?.message.includes('plan digest') && digestTamperGithub.calls.length === 0, 'tampered eval digest is rejected before any GitHub read or write')
+
+for (const [label, mutate, expectedMessage] of [
+  ['an unknown top-level key', manifest => { manifest.signed_by = 'nobody' }, 'fields must be exactly'],
+  ['an unknown result key', manifest => { manifest.results[0].waived = true }, 'fields must be exactly'],
+  ['a report over eval.max_report_bytes', manifest => { manifest.results[0].report = 'x'.repeat(129) }, 'report exceeds configured cap'],
+  ['fewer results than planned groups', manifest => { manifest.results.pop() }, 'expected exactly one result for every planned migration'],
+  ['a duplicated result identity', manifest => { manifest.results[1] = structuredClone(manifest.results[0]) }, 'result identity is unexpected or duplicated'],
+  ['a feed digest mismatch', manifest => { manifest.results[0].feed_digest = '0'.repeat(64) }, 'feed digest mismatch'],
+  ['a configured state that disagrees with eval.command', manifest => {
+    manifest.configured = false
+    manifest.results = []
+  }, 'configured state does not match eval.command'],
+]) {
+  const tampered = JSON.parse(fs.readFileSync(partitionEvalFile, 'utf8'))
+  mutate(tampered)
+  const tamperedFile = path.join(tempRoot, `partition-eval-${label.replaceAll(/[^a-z]+/g, '-')}.json`)
+  write(tamperedFile, JSON.stringify(tampered, null, 2))
+  const tamperedGithub = new FakeGitHub()
+  let tamperedError = null
+  try {
+    await runBot({
+      repo: 'example/partition-eval',
+      targetDir: partitionRepo.work,
+      token: 'test-token',
+      transport: tamperedGithub.transport.bind(tamperedGithub),
+      planFile: partitionPlanFile,
+      evalResultsFile: tamperedFile,
+      vendoredFeeds: path.join(root, 'feeds'),
+    })
+  } catch (error) {
+    tamperedError = error
+  }
+  assert(tamperedError?.message.includes('refusing eval results artifact') && tamperedError.message.includes(expectedMessage) && tamperedGithub.calls.length === 0, `eval manifest with ${label} is rejected before any GitHub read or write`)
+}
 
 write(path.join(partitionRepo.work, 'README.md'), 'default branch advanced after evaluation\n')
 git(partitionRepo.work, ['add', 'README.md'])
@@ -2287,6 +2769,21 @@ try {
   malformedPlanRefused = error.message.includes('refusing malformed plan document') && error.message.includes('line must be an integer')
 }
 assert(malformedPlanRefused, 'bot refuses malformed plan items before grouping or applying')
+
+const unconfiguredEvalRepo = makeRepo({ name: 'unconfigured-eval', files: baseFiles, config: { issues: { enabled: false } } })
+await evaluateForPublish({ targetDir: unconfiguredEvalRepo.work })
+const manifestConforms = ({ written }) => {
+  try {
+    assertValidEvalResults(written)
+  } catch {
+    return false
+  }
+  const result = validateDocument(written)
+  return result.type === 'eval' && result.errors.length === 0
+}
+assert(producedEvalManifests.some(({ artifact }) => artifact.configured && artifact.results.length > 0) && producedEvalManifests.some(({ artifact }) => !artifact.configured), 'tests produced both configured and unconfigured eval manifests')
+assert(producedEvalManifests.every(({ artifact, written }) => JSON.stringify(artifact) === JSON.stringify(written)), 'every written eval manifest matches the returned artifact')
+assert(producedEvalManifests.every(manifestConforms), 'every produced eval manifest passes the shared validator and its public schema')
 
 JSON.parse(fs.readFileSync(path.join(root, 'schema/model-eol.bot-config.schema.json'), 'utf8'))
 assert(true, 'bot config schema parses as JSON')

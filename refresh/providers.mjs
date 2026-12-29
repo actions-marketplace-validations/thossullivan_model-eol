@@ -1,6 +1,29 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { strictCrossChecks } from './cross-checks.mjs'
 import { fetchBoundedBody } from './fetch.mjs'
+import { readPageSource } from './representations.mjs'
+import {
+  MARKDOWN_ATX_HEADING,
+  MARKDOWN_ESCAPABLE,
+  MARKDOWN_THEMATIC_BREAK,
+  escapeHtml,
+  headingHtml,
+  htmlHeadingLineIndex,
+  htmlTableLineIndex,
+  isHtmlBody,
+  isListItemHeading,
+  isSetextUnderline,
+  markdownCellHtml,
+  markdownHeading,
+  markdownInlineText,
+  markdownPage,
+  markdownPipeTableToHtml,
+  markdownPipeTables,
+  stripFencedCodeBlocks,
+} from './markdown.mjs'
+
+export { markdownInlineText as googleInlineText, stripFencedCodeBlocks }
 
 export const PROVIDERS = {
   openai: {
@@ -8,6 +31,8 @@ export const PROVIDERS = {
     feedFile: 'openai.json',
     modelsUrl: 'https://api.openai.com/v1/models',
     deprecationsUrl: 'https://developers.openai.com/api/docs/deprecations',
+    deprecationsPageUrl: 'https://developers.openai.com/api/docs/deprecations',
+    deprecationsFetchUrl: 'https://developers.openai.com/api/docs/deprecations.md',
     keyEnv: 'OPENAI_API_KEY',
     headers: {},
   },
@@ -16,6 +41,8 @@ export const PROVIDERS = {
     feedFile: 'anthropic.json',
     modelsUrl: 'https://api.anthropic.com/v1/models',
     deprecationsUrl: 'https://platform.claude.com/docs/en/about-claude/model-deprecations',
+    deprecationsPageUrl: 'https://platform.claude.com/docs/en/about-claude/model-deprecations',
+    deprecationsFetchUrl: 'https://platform.claude.com/docs/en/about-claude/model-deprecations.md',
     aliasesUrl: 'https://platform.claude.com/docs/llms.txt',
     keyEnv: 'ANTHROPIC_API_KEY',
     headers: {
@@ -26,7 +53,8 @@ export const PROVIDERS = {
     publisher: 'google',
     feedFile: 'google.json',
     modelsUrl: 'https://generativelanguage.googleapis.com/v1beta/models',
-    deprecationsUrl: 'https://ai.google.dev/gemini-api/docs/deprecations',
+    deprecationsUrl: 'https://aistudio.google.com/docs/deprecations',
+    deprecationsFetchUrl: 'https://aistudio.google.com/docs/deprecations.md',
     keyEnv: 'GEMINI_API_KEY',
     keyEnvs: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
     keyHeader: 'x-goog-api-key',
@@ -37,6 +65,8 @@ export const PROVIDERS = {
     feedFile: 'mistral.json',
     modelsUrl: 'https://api.mistral.ai/v1/models',
     deprecationsUrl: 'https://docs.mistral.ai/models',
+    deprecationsPageUrl: 'https://docs.mistral.ai/models',
+    deprecationsFetchUrl: 'https://docs.mistral.ai/models.md',
     keyEnv: 'MISTRAL_API_KEY',
     headers: {},
   },
@@ -45,6 +75,8 @@ export const PROVIDERS = {
     feedFile: 'cohere.json',
     modelsUrl: 'https://api.cohere.com/v1/models?page_size=1000',
     deprecationsUrl: 'https://docs.cohere.com/docs/deprecations',
+    deprecationsPageUrl: 'https://docs.cohere.com/docs/deprecations',
+    deprecationsFetchUrl: 'https://docs.cohere.com/docs/deprecations.md',
     keyEnv: 'COHERE_API_KEY',
     headers: {},
   },
@@ -106,7 +138,7 @@ function decodeEntities(text) {
     .replace(/&([a-z]+);/gi, (match, name) => named.get(name.toLowerCase()) ?? match)
 }
 
-function plainText(fragment) {
+export function plainText(fragment) {
   return decodeEntities(stripComments(fragment)
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<[^>]*>/g, ' '))
@@ -116,7 +148,74 @@ function plainText(fragment) {
     .trim()
 }
 
-function dateCandidates(text) {
+const blankOut = match => ' '.repeat(match.length)
+
+function outermostTableSpans(html) {
+  const spans = []
+  let depth = 0
+  let start = 0
+  for (const tag of html.matchAll(/<(\/?)table\b[^>]*>/gi)) {
+    if (!tag[1]) {
+      if (!depth++) start = tag.index
+    } else if (depth && !--depth) spans.push([start, tag.index + tag[0].length])
+  }
+  if (depth) spans.push([start, html.length])
+  return spans
+}
+
+const isArchiveHeading = heading => /\bid\s*=\s*["']retired-models["']/i.test(heading.attrs) ||
+  /^(?:retired models|the following table lists the retired models\b.*)$/i.test(heading.text)
+
+// Maps a table offset to { text, archived }: the prose of its section and each enclosing section, without table text
+export function sectionProse(html, qualifier) {
+  const visible = String(html)
+    .replace(/<!--[\s\S]*?--!?>/g, blankOut)
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, blankOut)
+  const spans = outermostTableSpans(visible)
+  let outside = ''
+  let cursor = 0
+  for (const [start, end] of spans) {
+    outside += visible.slice(cursor, start) + ' '.repeat(end - start)
+    cursor = end
+  }
+  outside += visible.slice(cursor)
+  // Headings are matched with tables blanked, so an unclosed heading in a table can't swallow the next one.
+  const headings = [...outside.matchAll(/<h([1-6])\b([^>]*)>([\s\S]*?)<\/h\1>/gi)]
+    .map(match => ({ start: match.index, end: match.index + match[0].length, level: Number(match[1]), attrs: match[2], text: plainText(match[3]) }))
+  const own = headings.map((heading, index) => plainText(outside.slice(heading.end, headings[index + 1]?.start ?? outside.length)))
+  const root = plainText(outside.slice(0, headings[0]?.start ?? outside.length))
+  const open = []
+  const parents = headings.map((heading, index) => {
+    while (open.length && headings[open.at(-1)].level >= heading.level) open.pop()
+    const parent = open.at(-1) ?? -1
+    open.push(index)
+    return parent
+  })
+  return tableStart => {
+    const nearest = headings.findLastIndex(heading => heading.end <= tableStart)
+    if (nearest < 0) return { text: root, archived: false }
+    const chain = []
+    let archived = false
+    for (let index = nearest; index >= 0; index = parents[index]) {
+      chain.push(index)
+      // Dates under the retired-models archive are history; qualifiers above it describe available models.
+      if (isArchiveHeading(headings[index])) {
+        archived = true
+        break
+      }
+    }
+    for (const [position, index] of chain.slice(0, -1).entries()) {
+      if (!/retir/i.test(headings[index].text)) continue
+      const inherited = chain.slice(position + 1).find(ancestor => qualifier?.test(own[ancestor]))
+      if (inherited !== undefined) {
+        throw new Error(`section "${headings[index].text}" mentions retirement beneath the date qualifier of "${headings[inherited].text}"`)
+      }
+    }
+    return { text: chain.map(index => own[index]).join(' '), archived }
+  }
+}
+
+export function dateCandidates(text) {
   const normalised = plainText(text)
   const candidates = []
   for (const match of normalised.matchAll(new RegExp(DATE_PATTERN.source, 'g'))) {
@@ -203,16 +302,37 @@ function replacementTextTokens(text) {
   return valid
 }
 
-function replacementNote(text, tokens) {
-  let residual = text
-  for (const token of [...tokens].sort((a, b) => b.length - a.length)) {
-    residual = residual.replaceAll(token, ' ')
+function unwrapOuterBrackets(text) {
+  const closing = { '(': ')', '[': ']', '{': '}' }[text[0]]
+  if (!closing || text.at(-1) !== closing) return text
+  let depth = 0
+  for (let index = 0; index < text.length; index++) {
+    if (text[index] === text[0]) depth++
+    if (text[index] === closing) depth--
+    if (depth === 0 && index < text.length - 1) return text
   }
-  residual = residual
-    .replace(/[()[\]{}]/g, ' ')
-    .replace(/[;,|/]/g, ' ')
-  if (tokens.length) residual = residual.replace(/\b(?:or|and)\b/gi, ' ')
-  return residual.replace(/\s+/g, ' ').trim() || undefined
+  return depth === 0 ? text.slice(1, -1) : text
+}
+
+function replacementNote(text, tokens) {
+  const alternatives = [...tokens]
+    .sort((a, b) => b.length - a.length)
+    .map(token => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|')
+  const token = `(?<![A-Za-z0-9._-])(?:${alternatives})(?![A-Za-z0-9._-])`
+  const unit = `(?:${token}|[,;|/]|\\b(?:[Oo][Rr]|[Aa][Nn][Dd])\\b|\\s)`
+  const containsToken = new RegExp(token)
+  let residual = text
+  if (tokens.length) {
+    const leading = residual.match(new RegExp(`^(?:${unit})+`))?.[0]
+    if (leading && containsToken.test(leading)) residual = residual.slice(leading.length)
+    const trailing = residual.match(new RegExp(`(?:${unit})+[.,;:]?\\s*$`))?.[0]
+    if (trailing && containsToken.test(trailing)) residual = residual.slice(0, -trailing.length)
+  }
+  residual = unwrapOuterBrackets(residual.trim())
+  if (tokens.length && new RegExp(`^(?:${unit}|[()[\\]{}])+[.,;:]?$`).test(residual) && containsToken.test(residual)) return undefined
+  residual = residual.replace(/\s+/g, ' ').replace(/ ([,;:.)\]}])(?![A-Za-z0-9])/g, '$1').replace(/([([{]) /g, '$1').trim()
+  return /[\p{L}\p{N}]/u.test(residual) ? residual : undefined
 }
 
 export function extractReplacementFields(fragment) {
@@ -435,6 +555,8 @@ export function parseDeprecationsHtml(html, sourceUrl, provider = 'provider') {
   return [...unique.values()]
 }
 
+const OPENAI_NOTICE_HEADER = /^(?:notice|announcement) date$/
+
 function openAIHeaderIndexes(rows) {
   for (const [index, row] of rows.entries()) {
     const labels = row.cells.map(cell => cell.text.toLowerCase())
@@ -442,7 +564,16 @@ function openAIHeaderIndexes(rows) {
     const model = labels.findIndex(label => /\b(model|system)\b/i.test(label) && !/replacement|substitute/i.test(label))
     const replacement = labels.findIndex(label => /recommended\s+replacement|replacement|substitute\s+model|successor/i.test(label))
     if (date >= 0 && endpointLikeLabels(labels)) return { rejectedReason: 'endpoint-or-product-deprecation-table' }
-    if (date >= 0 && model >= 0 && replacement >= 0) return { row: index, date, model, replacement }
+    if (date >= 0 && model >= 0 && replacement >= 0) {
+      const notice = labels.findIndex(label => OPENAI_NOTICE_HEADER.test(label.trim()))
+      const unrecognised = labels.find((label, column) => column !== notice && /notice|announc/i.test(label))
+      if (unrecognised !== undefined) throw new Error(`openai deprecations table has an unrecognised notice header: ${unrecognised.trim()}`)
+      const statuses = labels.flatMap((label, column) => /\bstatus\b/i.test(label) ? [column] : [])
+      if (statuses.length > 1) throw new Error('openai deprecations table has more than one status column')
+      const status = statuses[0] ?? -1
+      if (status >= 0 && notice < 0) throw new Error('openai deprecations table has a status column but no notice date column')
+      return { row: index, date, model, replacement, notice, status }
+    }
   }
   return undefined
 }
@@ -469,33 +600,115 @@ function openAIAnnouncementDate(headings, tableStart) {
   return heading?.date
 }
 
+function openAINoticeDate(cell, id) {
+  let dates
+  try {
+    dates = cell ? dateCandidates(cell.text) : []
+  } catch (error) {
+    throw new Error(`openai deprecations entry ${id} has no valid notice date: ${error.message}`)
+  }
+  if (dates.length !== 1) throw new Error(`openai deprecations entry ${id} has no valid notice date`)
+  return dates[0].date
+}
+
+function openAIAssertRowShape(row, header) {
+  const span = /<t[hd]\b[^>]*\b(?:col|row)span\b/i.test(row.html)
+  if (span || row.cells.length !== header.cells.length) {
+    const text = plainText(row.html).replace(/\s+/g, ' ').trim().slice(0, 200)
+    throw new Error(`openai deprecations table row "${text}" has ${span ? 'a spanning cell' : `${row.cells.length} cells`}, but its header has ${header.cells.length} columns`)
+  }
+}
+
+function openAIStatusAccepted(status, shutdown, today) {
+  if (/^deprecated$/i.test(status)) return true
+  return /^shut ?down$/i.test(status) && shutdown <= today
+}
+
+const OPENAI_MONTH_DAYS = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
+function openAIMonthDaySnapshot(token) {
+  const match = token.match(/-(\d{2})(\d{2})(?:-preview)?$/)
+  const month = Number(match?.[1])
+  return Boolean(match) && month >= 1 && month <= 12 && Number(match[2]) >= 1 && Number(match[2]) <= OPENAI_MONTH_DAYS[month - 1]
+}
+
 function openAIModelIds(fragment) {
   const codes = codeText(fragment)
   const tokens = [...new Set((codes.length ? codes : [modelId(fragment)]).filter(Boolean).map(token => token.trim()))]
   if (!tokens.length) return undefined
-  const canonical = tokens.find(token => /\b(?:19|20)\d{2}[-_]\d{2}[-_]\d{2}\b/.test(token)) ?? tokens[0]
-  return {
+  const dated = tokens.filter(token => /\b(?:19|20)\d{2}[-_]\d{2}[-_]\d{2}\b/.test(token))
+  const candidates = tokens.filter(token => dated.includes(token) || openAIMonthDaySnapshot(token))
+  const snapshots = candidates.filter(token => !candidates.some(snapshot => token === `${snapshot}-completions`))
+  if (snapshots.length > 1) {
+    const undated = tokens.filter(token => !snapshots.includes(token))
+    const family = undated.length === 1 && snapshots.every(snapshot => /-(?:19|20)\d{2}-\d{2}-\d{2}$/.test(snapshot) && snapshot.slice(0, -11) === undated[0])
+    if (family) return snapshots.map(id => ({ id, aliases: [undated[0]] }))
+    const completionsOf = token => snapshots.find(snapshot => token === `${snapshot}-completions`)
+    const ambiguous = undated.find(token => MODEL_ID_PATTERN.test(token) && !completionsOf(token))
+    if (ambiguous) throw new Error(`openai deprecations row lists snapshots ${snapshots.join(', ')} with ambiguous alias ${ambiguous}`)
+    // Non-model tokens stay attached so the caller refuses the row rather than keeping part of it.
+    return snapshots.map((id, index) => ({ id, aliases: undated.filter(token => completionsOf(token) ? completionsOf(token) === id : !index) }))
+  }
+  const canonical = snapshots[0] ?? tokens[0]
+  return [{
     id: canonical,
     aliases: tokens.filter(token => token !== canonical),
-  }
+  }]
 }
 
-const openAIReplacement = extractReplacementFields
+// Without code elements, IDs come only from a cell that is a plain list of IDs, never from prose.
+function openAIReplacement(fragment) {
+  const text = plainText(fragment).trim()
+  if (codeText(fragment).length) return extractReplacementFields(fragment)
+  if (!Object.keys(extractReplacementFields(fragment)).length) return {}
+  const parts = [...new Set(text.split(/\s*(?:[,/]|\bor\b|\band\b)\s*/i).filter(Boolean))]
+  if (parts.length && parts.every(part => /^[a-z0-9][a-z0-9._-]*$/.test(part) && /[\d-]/.test(part))) {
+    return parts.length === 1 ? { replacement: parts[0] } : { replacement_options: parts }
+  }
+  const note = replacementNote(text, [])
+  return note ? { replacement_note: note } : {}
+}
 
-/** Parse the OpenAI docs page, whose announcement date is a section heading. */
-export function parseOpenAIDeprecations(html, sourceUrl = PROVIDERS.openai.deprecationsUrl) {
+const OPENAI_NON_MODEL_TOKEN = /^\/v\d+\/[a-z0-9_.-]+(?:\/[a-z0-9_.-]+)*$|^[A-Z][A-Za-z-]*(?: [A-Z][A-Za-z-]*)* API$|^OpenAI-Beta: [a-z_]+=v\d+$/
+const OPENAI_NON_MODEL_PRODUCTS = new Set([
+  'Agent Builder',
+  'Evals API and dashboard, Datasets, prompt optimizer, and graders for eval workflows',
+  'Self-serve fine-tuning API and dashboard',
+])
+const isOpenAINonModelToken = token => OPENAI_NON_MODEL_TOKEN.test(token) || OPENAI_NON_MODEL_PRODUCTS.has(token)
+
+/** Parse the OpenAI docs page, whose announcement date is a per-row notice date or a section heading. */
+const OPENAI_EARLIEST_ESTIMATE = /\s+earliest estimate$/i
+
+// The shutdown cell holds one date and nothing else, except the page's own "Earliest estimate" label.
+function openAIShutdownDate(text, id) {
+  const value = plainText(text)
+  const dateText = value.replace(OPENAI_EARLIEST_ESTIMATE, '')
+  let candidates = []
+  try {
+    candidates = dateCandidates(dateText)
+  } catch {}
+  const residual = dateText.replace(new RegExp(DATE_PATTERN.source, 'g'), '').replace(new RegExp(HUMAN_DATE_PATTERN.source, 'gi'), '').trim()
+  if (candidates.length !== 1 || residual) throw new Error(`openai deprecations entry ${id} has an unrecognised shutdown date: ${value}`)
+  return { shutdown: candidates[0].date, date_precision: dateText === value ? undefined : 'earliest' }
+}
+
+export function parseOpenAIDeprecations(html, sourceUrl = PROVIDERS.openai.deprecationsUrl, { now = new Date() } = {}) {
   if (typeof html !== 'string' || !html.trim()) throw new Error('openai deprecations page is empty')
   try {
     new URL(sourceUrl)
   } catch {
     throw new Error(`openai deprecations source is not a URL: ${sourceUrl}`)
   }
+  if (!(now instanceof Date) || Number.isNaN(now.getTime())) throw new Error('openai deprecations refresh clock is not a valid date')
+  const today = now.toISOString().slice(0, 10)
 
   const content = stripOpenAIChrome(html)
   const headings = openAIHeadings(content)
   const tables = [...content.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)]
   const records = []
   const skippedReasons = new Set()
+  const errors = []
   let recognisedTables = 0
 
   for (const table of tables) {
@@ -508,34 +721,60 @@ export function parseOpenAIDeprecations(html, sourceUrl = PROVIDERS.openai.depre
     }
     recognisedTables++
 
-    const announced = openAIAnnouncementDate(headings, table.index)
-    if (!announced) throw new Error('openai deprecations table has no announcement date')
+    const tableAnnounced = headers.notice >= 0 ? undefined : openAIAnnouncementDate(headings, table.index)
+    if (headers.notice < 0 && !tableAnnounced) throw new Error('openai deprecations table has no announcement date')
+    if (headers.notice >= 0) openAIAssertRowShape(rows[headers.row], rows[headers.row])
 
     for (const row of rows.slice(headers.row + 1)) {
-      const modelCell = row.cells[headers.model]
-      if (!modelCell || !modelCell.text) continue
-      const parsedModel = openAIModelIds(modelCell.html)
-      if (!parsedModel) throw new Error('openai deprecations table contains a row without a model id')
-      const modelTokens = [parsedModel.id, ...parsedModel.aliases]
-      if (modelTokens.some(token => !MODEL_ID_PATTERN.test(token))) {
-        const invalid = modelTokens.find(token => !MODEL_ID_PATTERN.test(token))
-        skippedReasons.add(/[\s/]/.test(invalid) ? 'endpoint-or-product-row' : 'invalid-model-id')
-        continue
-      }
+      try {
+        if (headers.notice >= 0) openAIAssertRowShape(row, rows[headers.row])
+        const modelCell = row.cells[headers.model]
+        if (!modelCell || !modelCell.text) continue
+        const parsedModels = openAIModelIds(modelCell.html)
+        if (!parsedModels) throw new Error('openai deprecations table contains a row without a model id')
+        const modelTokens = parsedModels.flatMap(parsedModel => [parsedModel.id, ...parsedModel.aliases])
+        const invalidTokens = modelTokens.filter(token => !MODEL_ID_PATTERN.test(token))
+        if (invalidTokens.length) {
+          const unclassified = invalidTokens.find(token => !isOpenAINonModelToken(token))
+          if (unclassified) throw new Error(`openai deprecations table refused row: invalid-model-id: ${unclassified}`)
+          if (invalidTokens.length < modelTokens.length) {
+            throw new Error(`openai deprecations table refused row: model ids beside endpoint-or-product tokens: ${modelTokens.join(', ')}`)
+          }
+          skippedReasons.add('endpoint-or-product-row')
+          continue
+        }
 
-      const shutdownCell = row.cells[headers.date]
-      const shutdown = shutdownCell ? dateFromText(shutdownCell.text) : undefined
-      if (!shutdown) throw new Error(`openai deprecations entry ${parsedModel.id} has no valid shutdown date`)
+        const announced = headers.notice >= 0 ? openAINoticeDate(row.cells[headers.notice], parsedModels[0].id) : tableAnnounced
+        const shutdownCell = row.cells[headers.date]
+        if (!shutdownCell || !dateFromText(shutdownCell.text)) throw new Error(`openai deprecations entry ${parsedModels[0].id} has no valid shutdown date`)
+        const { shutdown, date_precision } = openAIShutdownDate(shutdownCell.text, parsedModels[0].id)
+        if (headers.status >= 0) {
+          const status = row.cells[headers.status]?.text.trim() ?? ''
+          if (!openAIStatusAccepted(status, shutdown, today)) {
+            throw new Error(`openai deprecations entry ${parsedModels[0].id} has an unrecognised status for shutdown ${shutdown} on ${today}: ${status || '(empty)'}`)
+          }
+        }
+        if (shutdown < announced) {
+          throw new Error(`openai deprecations entry ${parsedModels[0].id} has shutdown before announcement`)
+        }
 
-      const replacementCell = row.cells[headers.replacement]
-      const item = { id: parsedModel.id, announced, shutdown, source: sourceUrl }
-      if (parsedModel.aliases.length) item.aliases = parsedModel.aliases
-      if (replacementCell) Object.assign(item, openAIReplacement(replacementCell.html))
-      if (item.shutdown < item.announced) {
-        throw new Error(`openai deprecations entry ${parsedModel.id} has shutdown before announcement`)
+        const replacementCell = row.cells[headers.replacement]
+        for (const parsedModel of parsedModels) {
+          const item = { id: parsedModel.id, announced, shutdown, source: sourceUrl }
+          if (date_precision) item.date_precision = date_precision
+          if (parsedModel.aliases.length) item.aliases = parsedModel.aliases
+          if (replacementCell) Object.assign(item, openAIReplacement(replacementCell.html))
+          records.push(item)
+        }
+      } catch (error) {
+        errors.push(error)
       }
-      records.push(item)
     }
+  }
+
+  if (errors.length === 1) throw errors[0]
+  if (errors.length > 1) {
+    throw new Error(`openai deprecations table failed for ${errors.length} rows:\n${errors.map(error => `  - ${error.message}`).join('\n')}`)
   }
 
   if (!recognisedTables) {
@@ -554,7 +793,7 @@ export function parseOpenAIDeprecations(html, sourceUrl = PROVIDERS.openai.depre
       unique.set(record.id, record)
       continue
     }
-    const sameLifecycle = previous.announced === record.announced && previous.shutdown === record.shutdown
+    const sameLifecycle = previous.announced === record.announced && previous.shutdown === record.shutdown && previous.date_precision === record.date_precision
     if (sameLifecycle && !sameReplacementPayload(previous, record)) {
       mergeReplacementPayloads(previous, record)
     }
@@ -563,6 +802,10 @@ export function parseOpenAIDeprecations(html, sourceUrl = PROVIDERS.openai.depre
         .filter(alias => alias !== previous.id)
       if (!previous.aliases.length) delete previous.aliases
       continue
+    }
+    const [kept, dropped] = record.announced > previous.announced ? [record, previous] : [previous, record]
+    if (record.announced !== previous.announced && (dropped.aliases ?? []).some(alias => !(kept.aliases ?? []).includes(alias))) {
+      throw new Error(`openai deprecations page has conflicting rows for ${record.id}: an earlier announcement names aliases the later one does not`)
     }
     if (record.announced > previous.announced) {
       record.aliases = [...new Set([...(record.aliases ?? []), ...(previous.aliases ?? [])])]
@@ -577,7 +820,7 @@ export function parseOpenAIDeprecations(html, sourceUrl = PROVIDERS.openai.depre
       if (!previous.aliases.length) delete previous.aliases
       continue
     }
-    if (record.shutdown !== previous.shutdown) {
+    if (record.shutdown !== previous.shutdown || record.date_precision !== previous.date_precision) {
       throw new Error(`openai deprecations page has conflicting rows for ${record.id}`)
     }
     previous.aliases = [...new Set([...(previous.aliases ?? []), ...(record.aliases ?? [])])]
@@ -585,6 +828,53 @@ export function parseOpenAIDeprecations(html, sourceUrl = PROVIDERS.openai.depre
     if (!previous.aliases.length) delete previous.aliases
   }
   return [...unique.values()]
+}
+
+function sourceMarkdownPage(markdown, label) {
+  try {
+    return markdownPage(markdown)
+  } catch (error) {
+    throw new Error(`${label}: ${error.message}`)
+  }
+}
+
+/** Convert OpenAI's Markdown deprecations page to the headings and tables that parseOpenAIDeprecations reads. */
+export function openAIMarkdownToHtml(markdown) {
+  const { lines, tableAt } = sourceMarkdownPage(markdown, 'openai deprecations page')
+  const fail = (index, message) => {
+    throw new Error(`openai deprecations page: line ${index + 1}: ${message}`)
+  }
+  const rawTable = htmlTableLineIndex(lines)
+  if (rawTable >= 0) fail(rawTable, 'HTML table in the Markdown source')
+  const rawHeading = htmlHeadingLineIndex(lines)
+  if (rawHeading >= 0) fail(rawHeading, 'HTML heading in the Markdown source')
+  const blocks = []
+  let paragraph = false
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]
+    const table = tableAt.get(index)
+    const heading = markdownHeading(line)
+    if (table) {
+      blocks.push(markdownPipeTableToHtml(table))
+      index += table.rows.length + 1
+    } else if (heading) {
+      blocks.push(headingHtml(heading, markdownCellHtml(heading.text.trim())))
+    } else if (paragraph && isSetextUnderline(line)) {
+      fail(index, 'setext heading; headings must use #')
+    } else if (isListItemHeading(line)) {
+      fail(index, 'heading inside a list item')
+    }
+    paragraph = Boolean(!table && !heading && line.trim() && !MARKDOWN_THEMATIC_BREAK.test(line))
+  }
+  return blocks.join('\n')
+}
+
+/** Parse the Markdown copy of the OpenAI docs page; the row rules stay in parseOpenAIDeprecations. */
+export function parseOpenAIDeprecationsMarkdown(markdown, sourceUrl = PROVIDERS.openai.deprecationsUrl, options = {}) {
+  if (typeof markdown !== 'string' || !markdown.trim()) throw new Error('openai deprecations page is empty')
+  const html = openAIMarkdownToHtml(markdown)
+  if (!html) throw new Error('openai deprecations page has no recognisable deprecations content')
+  return parseOpenAIDeprecations(html, sourceUrl, options)
 }
 
 function anthropicStatusHeaderIndexes(rows) {
@@ -640,6 +930,13 @@ function anthropicTentativeShutdown(text, id) {
 }
 
 const anthropicStatusStates = new WeakMap()
+// The page's stated lifecycle for each returned record, for the models API comparison only.
+const anthropicPageStates = new WeakMap()
+
+function noteAnthropicPageState(record, state) {
+  if (!anthropicPageStates.has(record)) anthropicPageStates.set(record, state)
+  else if (anthropicPageStates.get(record) !== state) anthropicPageStates.set(record, undefined)
+}
 
 function anthropicAnnouncementIndex(announcements) {
   const index = new Map()
@@ -716,10 +1013,12 @@ function parseAnthropicStatusTables(html, sourceUrl, announcements) {
       if (matchingAnnouncements.length) {
         for (const announcement of matchingAnnouncements) {
           assertAnthropicStatusMatchesAnnouncement(id, state, item, announcement)
+          noteAnthropicPageState(announcement, state)
         }
         continue
       }
       anthropicStatusStates.set(item, state)
+      noteAnthropicPageState(item, state)
       records.push(item)
     }
     if (!parsedRows) throw new Error('anthropic model status table has no rows')
@@ -743,7 +1042,8 @@ function parseAnthropicStatusTables(html, sourceUrl, announcements) {
   return { records: [...unique.values()], recognisedTables }
 }
 
-export function parseAnthropicDeprecations(html, sourceUrl = PROVIDERS.anthropic.deprecationsUrl) {
+/** Parse the deprecations page as HTML; the Markdown parser feeds its converted page through here. */
+export function parseAnthropicDeprecationsHtml(html, sourceUrl = PROVIDERS.anthropic.deprecationsUrl) {
   let announcements = []
   try {
     announcements = parseDeprecationsHtml(html, sourceUrl, 'anthropic')
@@ -757,6 +1057,100 @@ export function parseAnthropicDeprecations(html, sourceUrl = PROVIDERS.anthropic
   return records
 }
 
+const ANTHROPIC_COMPONENT_TAGS = new Set(['Note', 'Warning', 'Tip', 'Info'])
+const ANTHROPIC_LEADING_TAG = /^<\/?([A-Za-z][\w.-]*)(?=[\s/>])[^<>]*>/
+const ANTHROPIC_TRAILING_TAG = /<\/([A-Za-z][\w.-]*)\s*>$/
+const ANTHROPIC_HTML_STRUCTURE = /<\/?(?:table|thead|tbody|tr|td|th|h[1-6])(?=[\s/>])/i
+const ANTHROPIC_LIFECYCLE_LABEL = /\bmodels?\b|retire|deprecat|shutdown|sunset/i
+
+function anthropicProse(line, where) {
+  let text = line.trim()
+  let opened = 0
+  let closed = 0
+  if (/<!--|--!?>/.test(text)) throw new Error(`anthropic deprecations page has an unbalanced comment marker ${where}`)
+  for (let match; (match = text.match(ANTHROPIC_LEADING_TAG) ?? text.match(ANTHROPIC_TRAILING_TAG));) {
+    if (!ANTHROPIC_COMPONENT_TAGS.has(match[1])) throw new Error(`anthropic deprecations page has unsupported markup ${where}: ${line.trim()}`)
+    if (match[0].startsWith('</')) closed++
+    else if (!match[0].endsWith('/>')) opened++
+    text = (match.index ? text.slice(0, match.index) : text.slice(match[0].length)).trim()
+  }
+  if (ANTHROPIC_HTML_STRUCTURE.test(text)) throw new Error(`anthropic deprecations page has an HTML table or heading ${where}: ${line.trim()}`)
+  return { text, opened, closed }
+}
+
+const countDates = text => {
+  try {
+    return dateCandidates(text).length
+  } catch {
+    return 1
+  }
+}
+
+function assertAnthropicMarkdownTable(table, html, where) {
+  const rows = tableRows(html)
+  if (anthropicStatusHeaderRow(rows) || headerIndexes(rows, 'anthropic')) return
+  const labels = rows[0].cells.map(normaliseHeaderLabel)
+  if (labels.some(label => ANTHROPIC_LIFECYCLE_LABEL.test(label))) {
+    throw new Error(`anthropic deprecations table ${where} has an unrecognised layout: ${table.header.join(' | ')}`)
+  }
+}
+
+/** Convert the Markdown copy of the deprecations page to headings, prose, and tables in HTML. */
+export function anthropicMarkdownToHtml(markdown) {
+  if (typeof markdown !== 'string' || !markdown.trim()) throw new Error('anthropic deprecations page is empty')
+  const { lines, tableAt: tables } = markdownPage(markdown)
+  const output = []
+  let where = 'before the first heading'
+  let previous = ''
+  let componentDepth = 0
+  let dates = { heading: 0, prose: 0, component: 0 }
+  for (let index = 0; index < lines.length; index++) {
+    const table = tables.get(index)
+    if (table) {
+      const html = markdownPipeTableToHtml(table)
+      assertAnthropicMarkdownTable(table, html, where)
+      const announcement = headerIndexes(tableRows(html), 'anthropic')
+      if (announcement && !announcement.rejectedReason && !dates.heading && !dates.prose && dates.component) {
+        throw new Error(`anthropic deprecations table ${where} takes its only announcement date from a <Note> or other callout`)
+      }
+      output.push(html)
+      index += table.rows.length + 1
+      previous = ''
+      continue
+    }
+    const line = lines[index]
+    const heading = markdownHeading(line)
+    if (heading) {
+      if (componentDepth) throw new Error(`anthropic deprecations page has a heading inside a <Note> or other callout ${where}: ${line.trim()}`)
+      const { text } = anthropicProse(heading.text, where)
+      output.push(headingHtml(heading, markdownCellHtml(text)))
+      where = `under "${plainText(markdownCellHtml(text))}"`
+      dates = { heading: countDates(markdownCellHtml(text)), prose: 0, component: 0 }
+    } else if (/^ {0,3}=+[ \t]*$/.test(line) || (isSetextUnderline(line) && previous)) {
+      throw new Error(`anthropic deprecations page has a setext heading ${where}: ${previous || line.trim()}`)
+    } else if (isListItemHeading(line)) {
+      throw new Error(`anthropic deprecations page has a heading inside a list item ${where}: ${line.trim()}`)
+    } else if (line.trim()) {
+      const { text, opened, closed } = anthropicProse(line, where)
+      const inComponent = componentDepth > 0 || opened > 0
+      componentDepth = Math.max(0, componentDepth + opened - closed)
+      if (text) {
+        const html = markdownCellHtml(text)
+        dates[inComponent ? 'component' : 'prose'] += countDates(html)
+        output.push(`<p>${html}</p>`)
+      }
+    }
+    previous = heading || /^ {0,3}(?:[-*_][ \t]*){3,}$/.test(line) ? '' : line.trim()
+  }
+  return output.join('\n')
+}
+
+/** Parse the Markdown copy of the deprecations page; records cite the human page. */
+export function parseAnthropicDeprecations(markdown, sourceUrl = PROVIDERS.anthropic.deprecationsUrl) {
+  if (typeof markdown !== 'string' || !markdown.trim()) throw new Error('anthropic deprecations page is empty')
+  return parseAnthropicDeprecationsHtml(anthropicMarkdownToHtml(markdown), sourceUrl)
+}
+
 export function parseAnthropicModelsIndex(markdown, url = PROVIDERS.anthropic.aliasesUrl) {
   const urls = new Set()
   for (const match of String(markdown).matchAll(/https?:\/\/[^\s<>()[\]"'`]+/g)) {
@@ -768,21 +1162,6 @@ export function parseAnthropicModelsIndex(markdown, url = PROVIDERS.anthropic.al
   }
   if (!urls.size) throw new Error(`anthropic model index ${url} has no model pages`)
   return [...urls]
-}
-
-function stripFencedCodeBlocks(markdown) {
-  let fence
-  return markdown.split(/\r?\n/).map(line => {
-    if (fence) {
-      const closing = line.match(/^\s*(`{3,}|~{3,})\s*$/)
-      if (closing && closing[1][0] === fence[0] && closing[1].length >= fence.length) fence = undefined
-      return ''
-    }
-    const opening = line.match(/^\s*(`{3,}|~{3,})/)
-    if (!opening) return line
-    fence = opening[1]
-    return ''
-  }).join('\n')
 }
 
 export function parseAnthropicModelPage(markdown, url) {
@@ -851,20 +1230,282 @@ function googleModelId(fragment) {
 }
 
 function googleShutdown(text, id) {
-  if (!text || /^no\s+shutdown\s+date(?:\s+announced)?$/i.test(text) || /^[-\u2013\u2014]+$/.test(text)) return undefined
+  if (!text || /^(?:no\s+shutdown\s+date(?:\s+announced)?|n\/a)$/i.test(text) || /^[-\u2013\u2014]+$/.test(text)) return undefined
   const parsed = dateFromText(text)
   if (!parsed) throw new Error(`google deprecations entry ${id} has an unrecognised shutdown date: ${text}`)
   return parsed
 }
 
-function googleDatePrecision(html, shutdownText) {
-  return /earliest\s+possible|not\s+(?:be\s+)?moved\s+to\s+an\s+earlier\s+date|or\s+later|no\s+sooner\s+than/i.test(`${plainText(html)} ${shutdownText}`)
-    ? 'earliest'
-    : undefined
+const GOOGLE_PRECISION_PATTERN = /earliest\s+possible|not\s+(?:be\s+)?moved\s+to\s+an\s+earlier\s+date|or\s+later|no\s+sooner\s+than/i
+
+const GOOGLE_PRECISION_HINT = /\bearliest\b|\bno\s+sooner\b|\bnot\s+earlier\b|\bno\s+earlier\b|\bnot\s+before\b|\bon\s+or\s+after\b|\bsoonest\b/i
+
+function assertGooglePrecisionWording(text, context) {
+  if (GOOGLE_PRECISION_HINT.test(text) && !GOOGLE_PRECISION_PATTERN.test(text)) {
+    throw new Error(`google deprecations ${context} qualifies dates in unrecognised words: ${text}`)
+  }
 }
 
-/** Parse Google's Gemini deprecations tables. */
-export function parseGoogleDeprecations(html, sourceUrl = PROVIDERS.google.deprecationsUrl) {
+function googleDatePrecision(sectionText, shutdownText, id) {
+  assertGooglePrecisionWording(shutdownText, `entry ${id} shutdown cell`)
+  return GOOGLE_PRECISION_PATTERN.test(`${sectionText} ${shutdownText}`) ? 'earliest' : undefined
+}
+
+// The row's own ID in its replacement cell is routing prose, not a successor.
+function googleReplacementFields(html, id) {
+  const codes = codeText(html)
+  if (codes.length && codes.every(code => code === id)) {
+    const { replacement_note: note } = extractReplacementFields(html)
+    return note ? { replacement_note: note } : {}
+  }
+  const fields = extractReplacementFields(html.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (match, inner) => plainText(inner) === id ? inner : match))
+  if (fields.replacement === id) delete fields.replacement
+  if (fields.replacement_options) {
+    fields.replacement_options = fields.replacement_options.filter(token => token !== id)
+    if (!fields.replacement_options.length) delete fields.replacement_options
+  }
+  return fields
+}
+
+export const rowLifecycleLabel = record => `${record.shutdown ?? 'no date'} (${record.date_precision ?? 'exact'})`
+
+const GOOGLE_TABLE_HEADER = ['Model', 'Release date', 'Shutdown date', 'Recommended replacement']
+
+const unescapeMarkdown = text => text.replace(/\\([!-/:-@[-`{-~])/g, '$1')
+const googleInlineText = markdownInlineText
+
+function googleCellHtml(markdown, where) {
+  if (markdown.includes('{%')) throw new Error(`google deprecations table ${where} has a Markdoc tag in a cell: ${markdown}`)
+  const unlinked = markdown.replace(/(?<!\\)\[((?:[^[\]`]|`[^`]*`)*)\]\([^()\s]*\)/g, '$1')
+  const parts = []
+  let text = ''
+  for (let index = 0; index < unlinked.length; index++) {
+    const char = unlinked[index]
+    if (char === '\\' && parts.length % 2 === 0 && MARKDOWN_ESCAPABLE.test(unlinked[index + 1] ?? '')) {
+      text += char + unlinked[++index]
+    } else if (char === '`') {
+      parts.push(text)
+      text = ''
+    } else {
+      text += char
+    }
+  }
+  parts.push(text)
+  if (parts.length % 2 === 0) throw new Error(`google deprecations table ${where} has an unbalanced code span: ${markdown}`)
+  return parts.map((part, index) => index % 2 ? `<code>${escapeHtml(part)}</code>` : escapeHtml(googleInlineText(part))).join('')
+}
+
+const GOOGLE_MODEL_CELL = /^(?:`[^`]+`|\[`[^`]+`\]\([^()\s]*\))(?:\s+\(`v\d+(?:alpha|beta)?`\))?$/
+
+/** Split the lines inside one Markdoc table tag into rows of cell source text. */
+export function googleMarkdocRows(lines, where) {
+  const rows = [[]]
+  let indent
+  let cell
+  for (const line of lines) {
+    if (!line.trim()) continue
+    const separator = line.match(/^(\s*)---\s*$/)
+    if (separator && indent !== undefined && separator[1].length > indent) {
+      throw new Error(`google deprecations table ${where} has a row separator inside a cell`)
+    }
+    if (separator) {
+      if (!rows.at(-1).length) throw new Error(`google deprecations table ${where} has an empty row`)
+      rows.push([])
+      cell = undefined
+      continue
+    }
+    const bullet = line.match(/^(\s*)\*(?:\s(.*))?$/)
+    if (bullet) {
+      indent ??= bullet[1].length
+      if (bullet[1].length !== indent) throw new Error(`google deprecations table ${where} has a nested list: ${line.trim()}`)
+      cell = [bullet[2] ?? '']
+      rows.at(-1).push(cell)
+      continue
+    }
+    if (!cell || line.match(/^\s*/)[0].length <= indent) throw new Error(`google deprecations table ${where} has text outside a cell: ${line.trim()}`)
+    cell.push(line)
+  }
+  if (!rows.at(-1).length) throw new Error(`google deprecations table ${where} ends with an empty row`)
+  return rows.map(row => row.map(parts => parts.map(part => part.trim()).join(' ').trim()))
+}
+
+function googleValidatedTable(header, body, where) {
+  const labels = header.map(label => label.toLowerCase().replace(/\s+/g, ' '))
+  const expected = GOOGLE_TABLE_HEADER.slice(1).map(label => label.toLowerCase())
+  if (labels.length !== GOOGLE_TABLE_HEADER.length || !['model', 'agent'].includes(labels[0]) || labels.slice(1).join('|') !== expected.join('|')) {
+    throw new Error(`google deprecations table ${where} has an unrecognised header layout: ${header.join(' | ')}`)
+  }
+  if (!body.length) throw new Error(`google deprecations table ${where} has no rows`)
+  for (const [index, row] of body.entries()) {
+    if (row.length !== header.length) throw new Error(`google deprecations table ${where} row ${index + 1} has ${row.length} cells; the header has ${header.length}`)
+    if (!row[0]) throw new Error(`google deprecations table ${where} row ${index + 1} has an empty model cell`)
+    const bare = unescapeMarkdown(row[0])
+    if (!GOOGLE_MODEL_CELL.test(row[0]) && !(MODEL_ID_PATTERN.test(bare) && !/[*_~]/.test(row[0].replace(/\\[!-/:-@[-`{-~]/g, '')) && googleInlineText(row[0]) === bare)) {
+      throw new Error(`google deprecations table ${where} row ${index + 1} model cell is not one model ID: ${row[0]}`)
+    }
+  }
+  // Agent tables share the model layout, so both use the labels the HTML table reader expects.
+  const head = `<tr>${GOOGLE_TABLE_HEADER.map(label => `<th>${label}</th>`).join('')}</tr>`
+  return `<table>${head}${body.map(row => `<tr>${row.map(text => `<td>${googleCellHtml(text, where)}</td>`).join('')}</tr>`).join('')}</table>`
+}
+
+function googleMarkdocTable(lines, where) {
+  const [header, ...body] = googleMarkdocRows(lines, where)
+  return googleValidatedTable(header, body, where)
+}
+
+function googleHtmlTableRows(fragment, where, { allowTd = true, firstRowHeader = false } = {}) {
+  const rowPattern = /<tr(?=[\s>/])([^>]*)>([\s\S]*?)<\/tr\s*>/gi
+  const cellPattern = /<(th|td)(?=[\s>/])([^>]*)>([\s\S]*?)<\/\1\s*>/gi
+  const rows = []
+  if (fragment.replace(rowPattern, '').trim()) {
+    throw new Error(`google deprecations table ${where} has unexpected markup outside table rows`)
+  }
+  for (const row of fragment.matchAll(rowPattern)) {
+    const inner = row[2]
+    if (inner.replace(cellPattern, '').trim()) {
+      throw new Error(`google deprecations table ${where} has unexpected markup outside table cells`)
+    }
+    const cells = []
+    const requireTh = !allowTd || (firstRowHeader && !rows.length)
+    for (const cell of inner.matchAll(cellPattern)) {
+      const kind = cell[1].toLowerCase()
+      if (requireTh && kind !== 'th') throw new Error(`google deprecations table ${where} has a non-header cell in its header row`)
+      if (/\b(?:col|row)span\b/i.test(cell[2])) throw new Error(`google deprecations table ${where} uses colspan or rowspan`)
+      const text = cell[3].trim().split('\n').map(part => part.trim()).filter(Boolean).join(' ')
+      if (/<\/?[a-z]/i.test(text)) throw new Error(`google deprecations table ${where} has raw HTML in a cell: ${text}`)
+      cells.push(text)
+    }
+    if (!cells.length) throw new Error(`google deprecations table ${where} has an empty row`)
+    rows.push(cells)
+  }
+  return rows
+}
+
+function googleHtmlTable(lines, where) {
+  const raw = lines.join('\n').trim()
+  const match = raw.match(/^<table(?=[\s>/])([^>]*)>([\s\S]*)<\/table\s*>$/i)
+  if (!match) throw new Error(`google deprecations table ${where} has a malformed table tag: ${raw.slice(0, 80)}`)
+  const inner = match[2]
+  if (/<\/?table(?=[\s>/])/i.test(inner)) throw new Error(`google deprecations table ${where} has a nested or malformed table tag`)
+  if (/\b(?:col|row)span\b/i.test(inner)) throw new Error(`google deprecations table ${where} uses colspan or rowspan`)
+  const theadMatches = [...inner.matchAll(/<thead(?=[\s>/])[^>]*>([\s\S]*?)<\/thead\s*>/gi)]
+  const tbodyMatches = [...inner.matchAll(/<tbody(?=[\s>/])[^>]*>([\s\S]*?)<\/tbody\s*>/gi)]
+  if (theadMatches.length > 1 || tbodyMatches.length > 1) {
+    throw new Error(`google deprecations table ${where} has multiple thead or tbody sections`)
+  }
+  let remainder = inner
+  if (theadMatches.length) remainder = remainder.replace(theadMatches[0][0], '')
+  if (tbodyMatches.length) remainder = remainder.replace(tbodyMatches[0][0], '')
+  if (/<\/?t(?:head|body|foot)(?=[\s>/])/i.test(remainder)) {
+    throw new Error(`google deprecations table ${where} has malformed or unsupported table sections`)
+  }
+  let header
+  let body
+  if (theadMatches.length) {
+    const headRows = googleHtmlTableRows(theadMatches[0][1], where, { allowTd: false })
+    if (headRows.length !== 1) throw new Error(`google deprecations table ${where} must have one header row`)
+    header = headRows[0]
+    if (tbodyMatches.length) {
+      if (remainder.trim()) throw new Error(`google deprecations table ${where} has unexpected markup outside thead and tbody`)
+      body = googleHtmlTableRows(tbodyMatches[0][1], where)
+    } else {
+      body = googleHtmlTableRows(remainder, where)
+    }
+  } else {
+    if (tbodyMatches.length && remainder.trim()) throw new Error(`google deprecations table ${where} has unexpected markup outside tbody`)
+    const allRows = googleHtmlTableRows(tbodyMatches.length ? tbodyMatches[0][1] : remainder, where, { firstRowHeader: true })
+    if (!allRows.length) throw new Error(`google deprecations table ${where} has no rows`)
+    ;[header, ...body] = allRows
+  }
+  return googleValidatedTable(header, body, where)
+}
+
+/** Convert the Markdown source of Google's deprecations page to headings, prose, and tables in HTML. */
+export function googleMarkdownToHtml(markdown) {
+  const output = []
+  let where = 'before the first heading'
+  let table
+  let htmlTable
+  for (const line of stripFencedCodeBlocks(stripComments(markdown)).split('\n')) {
+    const trimmed = line.trim()
+    const tableTag = /\{%\s*\/?\s*table\b/.test(trimmed)
+    const htmlTableOpen = /<table(?=[\s>/])/i.test(trimmed)
+    const htmlTableClose = /<\/table\s*>/i.test(trimmed)
+    if (table) {
+      if (trimmed === '{% /table %}') {
+        output.push(googleMarkdocTable(table, where))
+        table = undefined
+      } else if (tableTag || htmlTableOpen || htmlTableClose) {
+        throw new Error(`google deprecations table ${where} has a nested or malformed table tag: ${trimmed}`)
+      } else {
+        table.push(line)
+      }
+      continue
+    }
+    if (htmlTable) {
+      if (htmlTableOpen || tableTag) {
+        throw new Error(`google deprecations table ${where} has a nested or malformed table tag: ${trimmed}`)
+      }
+      htmlTable.push(line)
+      if (htmlTableClose) {
+        output.push(googleHtmlTable(htmlTable, where))
+        htmlTable = undefined
+      }
+      continue
+    }
+    if (trimmed === '{% table %}') {
+      table = []
+      continue
+    }
+    if (htmlTableOpen) {
+      if (!/^<table(?=[\s>/])/i.test(trimmed)) {
+        throw new Error(`google deprecations table ${where} has a malformed table tag: ${trimmed}`)
+      }
+      htmlTable = [trimmed]
+      if (htmlTableClose) {
+        output.push(googleHtmlTable(htmlTable, where))
+        htmlTable = undefined
+      }
+      continue
+    }
+    if (htmlTableClose) {
+      throw new Error(`google deprecations table ${where} has an unmatched closing table tag: ${trimmed}`)
+    }
+    const unquoted = trimmed.replace(/^(?:>\s*)+/, '')
+    const pipeTable = /^\|.*\|$/.test(unquoted) || /^\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?$/.test(unquoted)
+    if (tableTag || pipeTable) {
+      throw new Error(`google deprecations page has an unsupported table ${where}: ${trimmed}`)
+    }
+    const heading = line.match(/^(#{1,6})\s+(.*)$/)
+    if (heading) {
+      const markdocAttrs = heading[2].match(/\s*\{%([^%]*)%\}\s*$/)
+      const hashAttrs = markdocAttrs ? null : heading[2].match(/\s*\{#([A-Za-z0-9_.:-]+)\}\s*$/)
+      const raw = (markdocAttrs ? heading[2].slice(0, markdocAttrs.index) : hashAttrs ? heading[2].slice(0, hashAttrs.index) : heading[2]).trim()
+      if (raw.includes('{%')) throw new Error(`google deprecations heading has an unrecognised Markdoc tag: ${heading[2]}`)
+      if (raw.includes('{#')) throw new Error(`google deprecations heading has an unrecognised anchor tag: ${heading[2]}`)
+      const text = googleInlineText(raw).trim()
+      const id = markdocAttrs ? markdocAttrs[1].match(/\bid\s*=\s*"([^"]*)"/)?.[1] : hashAttrs?.[1]
+      const level = heading[1].length
+      output.push(`<h${level}${id === undefined ? '' : ` id="${escapeHtml(id)}"`}>${escapeHtml(text)}</h${level}>`)
+      where = `under "${text}"`
+      continue
+    }
+    const prose = googleInlineText(trimmed.replace(/\{%[^%]*%\}/g, ' ')).trim()
+    if (prose) output.push(`<p>${escapeHtml(prose)}</p>`)
+  }
+  if (table || htmlTable) throw new Error(`google deprecations table ${where} is not closed`)
+  return output.join('\n')
+}
+
+/** Parse the Markdoc source of Google's Gemini deprecations page. */
+export function parseGoogleDeprecations(markdown, sourceUrl = PROVIDERS.google.deprecationsUrl) {
+  if (typeof markdown !== 'string' || !markdown.trim()) throw new Error('google deprecations page is empty')
+  return parseGoogleDeprecationsHtml(googleMarkdownToHtml(markdown), sourceUrl)
+}
+
+/** Parse Google deprecations tables in HTML; the Markdown parser feeds its converted page through here. */
+export function parseGoogleDeprecationsHtml(html, sourceUrl = PROVIDERS.google.deprecationsUrl) {
   if (typeof html !== 'string' || !html.trim()) throw new Error('google deprecations page is empty')
   try {
     new URL(sourceUrl)
@@ -873,7 +1514,9 @@ export function parseGoogleDeprecations(html, sourceUrl = PROVIDERS.google.depre
   }
 
   const tables = [...html.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)]
+  const governingProse = sectionProse(html, GOOGLE_PRECISION_PATTERN)
   const records = []
+  const archived = new WeakSet()
   const skippedReasons = new Set()
   let recognisedTables = 0
   for (const table of tables) {
@@ -885,6 +1528,8 @@ export function parseGoogleDeprecations(html, sourceUrl = PROVIDERS.google.depre
       continue
     }
     recognisedTables++
+    const section = governingProse(table.index)
+    assertGooglePrecisionWording(section.text, 'section prose')
     for (const row of rows.slice(headers.row + 1)) {
       const modelCell = row.cells[headers.model]
       const shutdownCell = row.cells[headers.date]
@@ -900,11 +1545,12 @@ export function parseGoogleDeprecations(html, sourceUrl = PROVIDERS.google.depre
       const item = { id, source: sourceUrl }
       if (shutdown) {
         item.shutdown = shutdown
-        const precision = googleDatePrecision(html, shutdownText)
+        const precision = googleDatePrecision(section.text, shutdownText, id)
         if (precision) item.date_precision = precision
       }
       const replacementCell = row.cells[headers.recommended]
-      if (replacementCell) Object.assign(item, extractReplacementFields(replacementCell.html))
+      if (replacementCell) Object.assign(item, googleReplacementFields(replacementCell.html, id))
+      if (section.archived) archived.add(item)
       records.push(item)
     }
   }
@@ -922,93 +1568,251 @@ export function parseGoogleDeprecations(html, sourceUrl = PROVIDERS.google.depre
       unique.set(record.id, record)
       continue
     }
-    const same = previous.announced === record.announced &&
+    const sameDates = previous.announced === record.announced &&
       previous.shutdown === record.shutdown &&
-      previous.date_precision === record.date_precision &&
       sameReplacementPayload(previous, record)
-    if (!same) throw new Error(`google deprecations page has conflicting rows for ${record.id}`)
+    if (sameDates && previous.date_precision === record.date_precision) continue
+    // An archive row yields to the available row with the same date; only their precision differs.
+    if (sameDates && archived.has(previous) !== archived.has(record)) {
+      if (archived.has(previous)) unique.set(record.id, record)
+      continue
+    }
+    throw new Error(`google deprecations page has conflicting rows for ${record.id}: ${rowLifecycleLabel(previous)} and ${rowLifecycleLabel(record)}`)
   }
   return [...unique.values()]
 }
 
-export const parseGoogleGeminiDeprecations = parseGoogleDeprecations
+const MISTRAL_OVERVIEW_HEADER = ['model', 'api name', 'status', 'context', 'summary']
+const MISTRAL_LIFECYCLE_HEADER = [...MISTRAL_OVERVIEW_HEADER, 'deprecation', 'retirement', 'replacement']
+const MISTRAL_LIFECYCLE_STATUSES = ['deprecated', 'retired']
+const MISTRAL_HUMAN_DATE = new RegExp(`^(?:${HUMAN_DATE_PATTERN.source})$`, 'i')
 
-function mistralHeaderIndexes(rows, pendingHeaders) {
-  const hasHeaderCells = rows.some(row => row.cells.some(cell => cell.kind === 'th'))
-  for (const [index, row] of rows.entries()) {
-    if (!row.cells.some(cell => cell.kind === 'th') && (hasHeaderCells || index > 0 || pendingHeaders)) continue
-    const labels = row.cells.map(cell => cell.text.trim().toLowerCase())
-    const required = { model: 'model', version: 'version', api: 'api', dates: 'deprecation retirement', alternative: 'alternative' }
-    const lifecycle = labels.some(label => /deprecation|retirement/.test(label)) ||
-      labels.filter(label => ['model', 'version', 'api', 'alternative'].includes(label)).length >= 2
-    if (!lifecycle) continue
-    if (row.cells.some(cell => cell.kind !== 'th') || labels.length !== Object.keys(required).length || Object.values(required).some(label => labels.filter(value => value === label).length !== 1)) {
-      throw new Error(`mistral deprecations table has unrecognised or ambiguous header: ${row.cells.map(cell => cell.text).join(' | ')}`)
+const markdownCellPlainText = cell => plainText(markdownCellHtml(cell))
+
+function mistralDate(text, id, field) {
+  const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  let date
+  try {
+    date = iso ? validDate(iso[1], iso[2], iso[3]) : MISTRAL_HUMAN_DATE.test(text) ? dateFromText(text) : undefined
+  } catch {
+    date = undefined
+  }
+  if (!date) throw new Error(`mistral deprecations row ${id} has an invalid ${field} date: ${text || '(empty)'}`)
+  return date
+}
+
+function mistralTableKind(table) {
+  const labels = table.header.map(cell => markdownCellPlainText(cell).toLowerCase())
+  if (labels.join('|') === MISTRAL_LIFECYCLE_HEADER.join('|')) return 'lifecycle'
+  if (labels.join('|') === MISTRAL_HTML_LIFECYCLE_HEADER.join('|')) return 'compact-lifecycle'
+  if (labels.join('|') === MISTRAL_OVERVIEW_HEADER.join('|')) return 'overview'
+  const lifecycle = labels.some(label => /deprecat|retire|replacement|alternative/.test(label)) ||
+    labels.filter(label => ['model', 'version', 'api', 'api name', 'status'].includes(label)).length >= 2
+  if (lifecycle) throw new Error(`mistral deprecations table has unrecognised or ambiguous header: ${table.header.join(' | ')}`)
+  return undefined
+}
+
+/** Validate and record one row from Mistral's 6-column deprecated-models table (Markdown or HTML). */
+function recordMistralCompactRow({ model, versionText, apiHtml, deprecationText, retirementText, alternativeText, position, allowCommas, sourceUrl, records, skipped }) {
+  const version = MISTRAL_NONE.has(versionText) ? '' : versionText
+  const ids = mistralApiIds(apiHtml, `${model || '(unnamed model)'} (${position})`, { allowCommas })
+  if (!ids.length) {
+    skipped.push({ model, version })
+    return
+  }
+  const [id, ...aliases] = ids
+  if (/-latest$/i.test(id)) throw new Error(`mistral deprecations row ${id} lists a -latest alias as its model id`)
+  const unknown = aliases.find(alias => !isMistralAlias(id, alias))
+  if (unknown) throw new Error(`mistral deprecations row ${id} lists ${unknown}, which is not a -latest alias, ${id} without its vendor prefix, or ${id} without its snapshot suffix`)
+  const announced = mistralDate(deprecationText, id, 'deprecation')
+  const shutdown = mistralDate(retirementText, id, 'retirement')
+  if (shutdown < announced) throw new Error(`mistral deprecations row ${id} has shutdown before announcement`)
+  const record = { id, announced, shutdown, source: sourceUrl }
+  if (!MISTRAL_NONE.has(alternativeText)) record.replacement_note = `Mistral lists ${alternativeText} as the alternative`
+  const previous = records.get(id)
+  if (previous && (previous.announced !== announced || previous.shutdown !== shutdown || !sameReplacementPayload(previous, record))) {
+    throw new Error(`mistral deprecations page has conflicting rows for ${id}`)
+  }
+  if (!previous) records.set(id, record)
+}
+
+const MISTRAL_ACTIVE_BULLET_PREFIX = /^-\s+\[[^\]]+\]\(\/(?:llms\/)?models\/[^)\s]+\)\s+\(/
+
+function extractMistralActiveBulletMeta(line) {
+  const match = line.match(MISTRAL_ACTIVE_BULLET_PREFIX)
+  if (!match) return undefined
+  let depth = 1
+  let inCode = false
+  for (let index = match[0].length; index < line.length; index++) {
+    const char = line[index]
+    if (char === '`') {
+      inCode = !inCode
+      continue
     }
-    return { row: index, width: labels.length, ...Object.fromEntries(Object.entries(required).map(([key, label]) => [key, labels.indexOf(label)])) }
+    if (inCode) continue
+    if (char === '(') depth++
+    else if (char === ')' && --depth === 0) return line.slice(match[0].length, index)
   }
   return undefined
 }
 
-function mistralUsDate(text, id) {
-  const match = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/)
-  if (match) {
-    const date = validDate(match[3], match[1], match[2])
-    if (date) return date
-  }
-  throw new Error(`mistral deprecations row ${id} has an invalid M/D/YYYY date: ${text}`)
+function revokeMistralAlias(byId, ownerOfAlias, id) {
+  const priorOwnerId = ownerOfAlias.get(id)
+  if (!priorOwnerId || priorOwnerId === id) return
+  const priorOwner = byId.get(priorOwnerId)
+  if (priorOwner) priorOwner.aliases = priorOwner.aliases.filter(value => value !== id)
+  ownerOfAlias.delete(id)
 }
 
-export function parseMistralDeprecations(html, sourceUrl = PROVIDERS.mistral.deprecationsUrl) {
-  if (typeof html !== 'string' || !html.trim()) throw new Error('mistral deprecations page is empty')
+function extractMistralActiveFromBullets(markdown, deprecatedIds) {
+  const byId = new Map()
+  const ownerOfAlias = new Map()
+  let deprecatedHeadingLevel = null
+  for (const rawLine of stripFencedCodeBlocks(stripComments(markdown)).split(/\r?\n/)) {
+    const trimmed = rawLine.trim()
+    const heading = trimmed.match(/^(#{1,6})\s+(.+?)\s*#*$/)
+    if (heading) {
+      const level = heading[1].length
+      if (deprecatedHeadingLevel !== null && level <= deprecatedHeadingLevel) {
+        deprecatedHeadingLevel = null
+      }
+      if (deprecatedHeadingLevel === null && /deprecat|retir/i.test(heading[2])) {
+        deprecatedHeadingLevel = level
+      }
+      continue
+    }
+    if (deprecatedHeadingLevel !== null) continue
+    const meta = extractMistralActiveBulletMeta(trimmed)
+    if (meta === undefined) continue
+    const codes = [...meta.matchAll(/`([^`]+)`/g)].map(match => match[1].trim()).filter(Boolean)
+    if (!codes.length) continue
+    for (const code of codes) {
+      if (!MODEL_ID_PATTERN.test(code)) {
+        throw new Error(`mistral active model bullet has invalid model id: ${code}`)
+      }
+    }
+    const id = codes.find(code => !/-latest$/i.test(code))
+    if (!id || deprecatedIds.has(id)) continue
+    revokeMistralAlias(byId, ownerOfAlias, id)
+    const aliases = [...new Set(codes.filter(code => code !== id && !deprecatedIds.has(code)))]
+    const existing = byId.get(id)
+    if (existing) {
+      for (const alias of aliases) {
+        if (byId.has(alias)) continue
+        if (ownerOfAlias.has(alias) && ownerOfAlias.get(alias) !== id) continue
+        if (!existing.aliases.includes(alias)) existing.aliases.push(alias)
+        ownerOfAlias.set(alias, id)
+      }
+      continue
+    }
+    const keptAliases = []
+    for (const alias of aliases) {
+      if (byId.has(alias) || (ownerOfAlias.has(alias) && ownerOfAlias.get(alias) !== id)) continue
+      ownerOfAlias.set(alias, id)
+      keptAliases.push(alias)
+    }
+    byId.set(id, { id, aliases: keptAliases })
+  }
+  return { byId, ownerOfAlias }
+}
+
+/** Extract active Mistral models and aliases from docs.mistral.ai/models.md bullets and overview tables. */
+export function parseMistralActiveModelsMarkdown(markdown, deprecatedIds = new Set()) {
+  if (typeof markdown !== 'string' || !markdown.trim() || isHtmlBody(markdown)) return []
+  const excluded = deprecatedIds instanceof Set ? deprecatedIds : new Set(deprecatedIds)
+  const { byId: activeById, ownerOfAlias } = extractMistralActiveFromBullets(markdown, excluded)
+  for (const table of markdownPipeTables(markdown)) {
+    if (mistralTableKind(table) !== 'overview') continue
+    for (const cells of table.rows) {
+      const status = markdownCellPlainText(cells[2])
+      if (/deprecat|retire/i.test(status)) continue
+      const apiId = markdownCellPlainText(cells[1])
+      if (MISTRAL_NONE.has(apiId)) continue
+      if (!MODEL_ID_PATTERN.test(apiId)) {
+        throw new Error(`mistral overview table has invalid model id: ${apiId}`)
+      }
+      if (/-latest$/i.test(apiId) || excluded.has(apiId) || activeById.has(apiId)) continue
+      revokeMistralAlias(activeById, ownerOfAlias, apiId)
+      activeById.set(apiId, { id: apiId, aliases: [] })
+    }
+  }
+  const models = [...activeById.values()]
+  identityIndex(models)
+  return models
+}
+
+/** Parse the Markdown copy of Mistral's models page; records cite sourceUrl, the human page. */
+export function parseMistralDeprecationsMarkdown(markdown, sourceUrl = PROVIDERS.mistral.deprecationsUrl, { now = new Date() } = {}) {
+  if (typeof markdown !== 'string' || !markdown.trim()) throw new Error('mistral deprecations page is empty')
   try {
     new URL(sourceUrl)
   } catch {
     throw new Error(`mistral deprecations source is not a URL: ${sourceUrl}`)
   }
-
+  if (!(now instanceof Date) || Number.isNaN(now.getTime())) throw new Error('mistral deprecations refresh clock is not a valid date')
+  if (isHtmlBody(markdown)) throw new Error('mistral deprecations page is HTML, not Markdown')
+  if (/<table\b/i.test(stripFencedCodeBlocks(stripComments(markdown)))) throw new Error('mistral deprecations page has an HTML table, which the Markdown reader does not parse')
+  let tables
+  try {
+    tables = markdownPipeTables(markdown)
+  } catch (error) {
+    throw new Error(`mistral deprecations page: ${error.message}`)
+  }
+  const today = now.toISOString().slice(0, 10)
   const records = new Map()
   const skipped = []
-  let pendingHeaders
   let recognisedTables = 0
-  for (const table of html.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)) {
-    const rows = tableRows(table[1])
-    const ownHeaders = mistralHeaderIndexes(rows, pendingHeaders)
-    if (pendingHeaders && (/<h[1-6]\b/i.test(html.slice(pendingHeaders.end, table.index)) ||
-      ownHeaders || !rows.length || rows.some(row => !row.cells.length || row.cells.some(cell => cell.kind !== 'td')))) {
-      throw new Error('mistral deprecations table has a dangling header without an immediately following body table')
+  for (const table of tables) {
+    const kind = mistralTableKind(table)
+    if (kind === 'overview') {
+      for (const cells of table.rows) {
+        const status = markdownCellPlainText(cells[2])
+        if (/deprecat|retire/i.test(status)) {
+          throw new Error(`mistral models overview lists ${markdownCellPlainText(cells[1]) || markdownCellPlainText(cells[0])} as ${status} without lifecycle dates`)
+        }
+      }
     }
-    const headers = ownHeaders ?? pendingHeaders?.headers
-    const dataRows = ownHeaders ? rows.slice(ownHeaders.row + 1) : rows
-    pendingHeaders = undefined
-    if (!headers) continue
-    if (!dataRows.length) {
-      pendingHeaders = { headers, end: table.index + table[0].length }
+    if (kind === 'compact-lifecycle') {
+      const heading = markdownCellPlainText(table.heading ?? '')
+      if (!/deprecat|retir/i.test(heading)) throw new Error(`mistral lifecycle table is not under a deprecated or retired models heading: ${heading || '(none)'}`)
+      if (!table.rows.length) continue
+      recognisedTables++
+      for (const [index, cells] of table.rows.entries()) {
+        recordMistralCompactRow({
+          model: markdownCellPlainText(cells[0]),
+          versionText: markdownCellPlainText(cells[1]),
+          apiHtml: markdownCellHtml(cells[2]),
+          deprecationText: markdownCellPlainText(cells[3]),
+          retirementText: markdownCellPlainText(cells[4]),
+          alternativeText: markdownCellPlainText(cells[5]),
+          position: `row ${index + 1}`,
+          allowCommas: true,
+          sourceUrl,
+          records,
+          skipped,
+        })
+      }
       continue
     }
+    if (kind !== 'lifecycle' || !table.rows.length) continue
     recognisedTables++
-    for (const [index, row] of dataRows.entries()) {
-      const model = (row.cells[headers.model]?.text ?? '').replace(/\s*↗\s*$/, '')
-      const version = row.cells[headers.version]?.text ?? ''
-      const id = row.cells[headers.api]?.text ?? ''
-      const label = id || `${model || '(unnamed model)'} ${version} (row ${index + 1})`.trim()
-      if (row.cells.length !== headers.width || row.cells.some(cell => cell.kind !== 'td')) {
-        throw new Error(`mistral deprecations row ${label} has unexpected cells`)
+    for (const [index, cells] of table.rows.entries()) {
+      const [model, id, status, , , deprecation, retirement, alternative] = cells.map(markdownCellPlainText)
+      const label = id || `${model || '(unnamed model)'} (row ${index + 1})`
+      if (!MISTRAL_LIFECYCLE_STATUSES.includes(status.toLowerCase())) {
+        throw new Error(`mistral deprecations row ${label} has an unrecognised status: ${status || '(empty)'}`)
       }
       if (!id) {
-        skipped.push({ model, version })
+        skipped.push({ model, version: '' })
         continue
       }
-      if (!MODEL_ID_PATTERN.test(id)) {
-        throw new Error(`mistral deprecations table refused row: invalid-model-id: ${id}`)
-      }
-      const dates = row.cells[headers.dates].text
-      const match = dates.match(/^(\d{1,2}\/\d{1,2}\/\d{4}) (\d{1,2}\/\d{1,2}\/\d{4})$/)
-      if (!match) throw new Error(`mistral deprecations row ${id} must contain exactly two M/D/YYYY dates: ${dates || '(empty)'}`)
-      const announced = mistralUsDate(match[1], id)
-      const shutdown = mistralUsDate(match[2], id)
+      if (!MODEL_ID_PATTERN.test(id)) throw new Error(`mistral deprecations table refused row: invalid-model-id: ${id}`)
+      const announced = mistralDate(deprecation, id, 'deprecation')
+      const shutdown = mistralDate(retirement, id, 'retirement')
       if (shutdown < announced) throw new Error(`mistral deprecations row ${id} has shutdown before announcement`)
-      const alternative = row.cells[headers.alternative].text
+      if (status.toLowerCase() === 'retired' && shutdown > today) {
+        throw new Error(`mistral deprecations row ${id} is Retired but its retirement date ${shutdown} is after ${today}`)
+      }
       const record = { id, announced, shutdown, source: sourceUrl }
       if (alternative) record.replacement_note = `Mistral lists ${alternative} as the alternative`
       const previous = records.get(id)
@@ -1018,9 +1822,138 @@ export function parseMistralDeprecations(html, sourceUrl = PROVIDERS.mistral.dep
       if (!previous) records.set(id, record)
     }
   }
-  if (pendingHeaders) throw new Error('mistral deprecations table has a dangling header without a following body table')
   if (!recognisedTables) throw new Error('mistral deprecations page has no recognised model tables with data rows')
   if (!records.size) throw new Error('mistral deprecations page has no model entries')
+  return { records: [...records.values()], skipped }
+}
+
+const MISTRAL_HTML_LIFECYCLE_HEADER = ['model', 'version', 'api', 'deprecation', 'retirement', 'alternative']
+const MISTRAL_HIDDEN_ELEMENT = /<(script|style|template)(?=[\s>/])[^>]*>/gi
+const MISTRAL_CHIP_OPEN = /^<(?:code\b|span\b[^>]*\bdata-code-inline\s*=\s*["']?true\b)/i
+const MISTRAL_NONE = new Set(['', '-'])
+
+/** The page without script, style, and template elements, cut out by position rather than rewritten. */
+function mistralVisibleHtml(html) {
+  const lower = html.toLowerCase()
+  const parts = []
+  let cursor = 0
+  for (const open of html.matchAll(MISTRAL_HIDDEN_ELEMENT)) {
+    if (open.index < cursor) continue
+    parts.push(html.slice(cursor, open.index))
+    const close = lower.indexOf(`</${open[1].toLowerCase()}`, open.index + open[0].length)
+    const end = close < 0 ? -1 : lower.indexOf('>', close)
+    if (end < 0) throw new Error(`mistral models page has an unclosed <${open[1].toLowerCase()}> element`)
+    cursor = end + 1
+  }
+  parts.push(html.slice(cursor))
+  return stripComments(parts.join(' '))
+}
+
+/** The ids in an API cell, one per inline-code chip element; the first is the model, the rest are aliases. */
+function mistralApiIds(cellHtml, label, { allowCommas = false } = {}) {
+  const chips = []
+  const outside = []
+  let chip
+  let cursor = 0
+  for (const tag of cellHtml.matchAll(/<(\/?)([A-Za-z][A-Za-z0-9-]*)\b[^>]*?(\/?)>/g)) {
+    const name = tag[2].toLowerCase()
+    if (tag[3]) continue
+    if (!chip) {
+      if (tag[1] || !MISTRAL_CHIP_OPEN.test(tag[0])) continue
+      outside.push(cellHtml.slice(cursor, tag.index))
+      chip = { name, depth: 1, start: tag.index + tag[0].length }
+      continue
+    }
+    if (!tag[1] && MISTRAL_CHIP_OPEN.test(tag[0])) throw new Error(`mistral deprecations row ${label} has a nested API id chip`)
+    if (name !== chip.name) continue
+    chip.depth += tag[1] ? -1 : 1
+    if (chip.depth) continue
+    chips.push(plainText(cellHtml.slice(chip.start, tag.index)))
+    cursor = tag.index + tag[0].length
+    chip = undefined
+  }
+  if (chip) throw new Error(`mistral deprecations row ${label} has an unclosed API id chip`)
+  outside.push(cellHtml.slice(cursor))
+  const outsideTexts = outside.map(plainText)
+  const loose = outsideTexts.filter(Boolean).join(' ')
+  const validOutside = chips.length
+    ? outsideTexts.every((text, index) => (allowCommas && index > 0 && index < outsideTexts.length - 1 ? text === '' || text === ',' : text === ''))
+    : MISTRAL_NONE.has(loose)
+  if (!validOutside) {
+    throw new Error(`mistral deprecations row ${label} has API text outside an id chip: ${loose}`)
+  }
+  for (const id of chips) {
+    if (!MODEL_ID_PATTERN.test(id)) throw new Error(`mistral deprecations table refused row: invalid-model-id: ${id || '(empty)'}`)
+  }
+  return [...new Set(chips)]
+}
+
+/** True when a chip after the model id names the same model: a -latest alias, or the id without a one-word vendor prefix or a four-digit snapshot. */
+function isMistralAlias(id, alias) {
+  if (/-latest$/i.test(alias)) return true
+  if (/^[a-z]+-/i.test(id) && id.slice(id.indexOf('-') + 1) === alias) return true
+  return /-\d{4}$/.test(id) && id.slice(0, -5) === alias
+}
+
+function mistralHtmlTableKind(labels) {
+  if (labels.join('|') === MISTRAL_HTML_LIFECYCLE_HEADER.join('|')) return 'lifecycle'
+  const lifecycle = labels.some(label => /deprecat|retire|replacement|alternative/.test(label)) ||
+    labels.filter(label => ['model', 'version', 'api', 'api name', 'status'].includes(label)).length >= 2
+  if (lifecycle) throw new Error(`mistral deprecations table has unrecognised or ambiguous header: ${labels.join(' | ')}`)
+  return undefined
+}
+
+/** Parse the visible deprecated-models table of Mistral's HTML models page into the Markdown parser's record shape. */
+export function parseMistralDeprecationsHtml(html, sourceUrl = PROVIDERS.mistral.deprecationsUrl) {
+  if (typeof html !== 'string' || !html.trim()) throw new Error('mistral models page is empty')
+  try {
+    new URL(sourceUrl)
+  } catch {
+    throw new Error(`mistral deprecations source is not a URL: ${sourceUrl}`)
+  }
+  if (!isHtmlBody(html)) throw new Error('mistral models page is not HTML')
+  const visible = mistralVisibleHtml(html)
+  const records = new Map()
+  const skipped = []
+  let recognisedTables = 0
+  for (const [start, end] of outermostTableSpans(visible)) {
+    const table = visible.slice(start, end)
+    if (/<table\b/i.test(table.slice(1))) throw new Error('mistral models page has a nested table')
+    const rows = tableRows(table)
+    if (!rows.length) continue
+    const kind = mistralHtmlTableKind(rows[0].cells.map(cell => cell.text.toLowerCase()))
+    if (kind !== 'lifecycle') continue
+    const headings = [...visible.slice(0, start).matchAll(/<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]\s*>/gi)]
+    const heading = headings.length ? plainText(headings.at(-1)[1]) : ''
+    if (!/deprecat|retir/i.test(heading)) throw new Error(`mistral lifecycle table is not under a deprecated or retired models heading: ${heading || '(none)'}`)
+    if (/<t[hd]\b[^>]*\b(?:rowspan|colspan)\s*=/i.test(table)) throw new Error('mistral deprecations table has merged cells')
+    if (rows[0].cells.some(cell => cell.kind !== 'th')) throw new Error('mistral deprecations table header is not a header row')
+    const body = rows.slice(1)
+    if (!body.length) continue
+    recognisedTables++
+    for (const [index, row] of body.entries()) {
+      const position = `row ${index + 1}`
+      if (row.cells.length !== MISTRAL_HTML_LIFECYCLE_HEADER.length || row.cells.some(cell => cell.kind !== 'td')) {
+        throw new Error(`mistral deprecations table ${position} is not ${MISTRAL_HTML_LIFECYCLE_HEADER.length} data cells: ${row.cells.map(cell => `<${cell.kind}>`).join('') || '(no cells)'}`)
+      }
+      const [modelCell, versionCell, apiCell, deprecationCell, retirementCell, alternativeCell] = row.cells
+      recordMistralCompactRow({
+        model: modelCell.text,
+        versionText: versionCell.text,
+        apiHtml: apiCell.html,
+        deprecationText: deprecationCell.text,
+        retirementText: retirementCell.text,
+        alternativeText: alternativeCell.text,
+        position,
+        allowCommas: false,
+        sourceUrl,
+        records,
+        skipped,
+      })
+    }
+  }
+  if (!recognisedTables) throw new Error('mistral models page has no recognised deprecated models table with data rows')
+  if (!records.size) throw new Error('mistral models page has no model entries')
   return { records: [...records.values()], skipped }
 }
 
@@ -1063,17 +1996,74 @@ function cohereSingleCode(item) {
 function cohereHeaderIndexes(rows) {
   const row = rows[0]
   const labels = row?.cells.map(cell => cell.text.trim().toLowerCase()) ?? []
-  const required = { date: 'shutdown date', model: 'deprecated model', recommended: 'recommended replacement' }
-  const allowed = [...Object.values(required), 'deprecated model price']
+  const dateLabels = labels.filter(label => label === 'shutdown date' || label === 'deprecation date')
+  const allowed = ['shutdown date', 'deprecation date', 'deprecated model', 'deprecated model price', 'recommended replacement']
+  const model = labels.indexOf('deprecated model')
+  const recommended = labels.indexOf('recommended replacement')
   const price = labels.indexOf('deprecated model price')
-  // A price column must follow its model column.
+  // A price column must follow its model column, and only one date column is allowed.
   if (!labels.length || row.cells.some(cell => cell.kind !== 'th') ||
     labels.some(label => !allowed.includes(label)) || new Set(labels).size !== labels.length ||
-    Object.values(required).some(label => !labels.includes(label)) ||
-    (price >= 0 && price < labels.indexOf(required.model))) {
+    dateLabels.length !== 1 || model < 0 || recommended < 0 ||
+    (price >= 0 && price < model)) {
     throw new Error(`unrecognised or ambiguous model table header: ${row?.cells.map(cell => cell.text).join(' | ') || '(missing)'}`)
   }
-  return { row: 0, ...Object.fromEntries(Object.entries(required).map(([key, label]) => [key, labels.indexOf(label)])) }
+  return { row: 0, date: labels.indexOf(dateLabels[0]), model, recommended }
+}
+
+function cohereTableProseCodeCount(body, announced, records) {
+  const modelShutdowns = new Map()
+  const replacementShutdowns = new Map()
+  for (const record of records) {
+    const dates = modelShutdowns.get(record.id) ?? new Set()
+    if (record.shutdown) dates.add(record.shutdown)
+    modelShutdowns.set(record.id, dates)
+    for (const target of [record.replacement, ...(record.replacement_options ?? [])].filter(Boolean)) {
+      const targetDates = replacementShutdowns.get(target) ?? new Set()
+      if (record.shutdown) targetDates.add(record.shutdown)
+      replacementShutdowns.set(target, targetDates)
+    }
+  }
+  const proseHtml = body.replace(/<table\b[^>]*>[\s\S]*?<\/table\s*>/gi, ' ')
+  const leafListItem = /<li\b[^>]*>((?:(?!<li\b)[\s\S])*?)<\/li\s*>/gi
+  const listBlocks = [...proseHtml.matchAll(leafListItem)].map(match => match[1])
+  const outsideLists = proseHtml.replace(leafListItem, ' ')
+  const blocks = [
+    ...listBlocks,
+    ...[...outsideLists.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p\s*>/gi)].map(match => match[1]),
+  ]
+  let count = 0
+  for (const block of blocks) {
+    const codes = codeText(block)
+    if (!codes.length) continue
+    const paramUses = (block.match(/\bthe\s+<code\b[^>]*>\s*model\s*<\/code>\s+parameter\b/gi) ?? []).length
+    let paramCount = 0
+    const referencedModels = []
+    const referencedReplacements = []
+    let valid = true
+    for (const code of codes) {
+      if (modelShutdowns.has(code)) referencedModels.push(code)
+      else if (replacementShutdowns.has(code)) referencedReplacements.push(code)
+      else if (code === 'model' && paramCount < paramUses) paramCount++
+      else {
+        valid = false
+        break
+      }
+    }
+    if (!valid) continue
+    const dates = dateCandidates(plainText(block)).map(candidate => candidate.date)
+    const allowedDates = new Set([announced])
+    const dateSets = referencedModels.length
+      ? referencedModels.map(id => modelShutdowns.get(id))
+      : referencedReplacements.map(id => replacementShutdowns.get(id))
+    if (dateSets.length) {
+      const shared = [...dateSets[0]].filter(date => dateSets.every(set => set.has(date)))
+      for (const date of shared) allowedDates.add(date)
+    }
+    if (dates.some(date => !allowedDates.has(date))) continue
+    count += codes.length
+  }
+  return count
 }
 
 function cohereReplacementFields(fragment) {
@@ -1189,6 +2179,7 @@ function cohereSectionRecords(body, announced, sourceUrl) {
         }
       }
     }
+    accountedCodes += cohereTableProseCodeCount(body, announced, records)
     if (codeText(body).length !== accountedCodes) throw new Error('unrecognised code ids outside model and replacement cells')
     return records
   }
@@ -1277,6 +2268,127 @@ export function parseCohereDeprecations(html, sourceUrl = PROVIDERS.cohere.depre
     }
   }
   return [...records.values()]
+}
+
+const MARKDOWN_LIST_ITEM = /^( *)([*+-]|\d{1,9}[.)])(?:( +)(.*))?$/
+const MARKDOWN_HTML_BLOCK = /^ {0,3}<\/?[A-Za-z][A-Za-z0-9-]*(?:[\s/>]|$)/
+
+/** Render Cohere's Markdown page as the headings, paragraphs, lists, and tables that parseCohereDeprecations reads. */
+export function cohereMarkdownToHtml(markdown) {
+  if (typeof markdown !== 'string') throw new Error('cohere deprecations page must be a string')
+  if (isHtmlBody(markdown)) throw new Error('cohere deprecations page is HTML, not Markdown')
+  const { lines, tableAt } = sourceMarkdownPage(markdown, 'cohere deprecations page')
+  const fail = (index, message) => {
+    throw new Error(`cohere deprecations page: line ${index + 1}: ${message}`)
+  }
+  const rawTable = htmlTableLineIndex(lines)
+  if (rawTable >= 0) fail(rawTable, 'HTML table in the Markdown source')
+  const html = []
+  const lists = []
+  let paragraph = []
+  let blank = false
+  const flushParagraph = () => {
+    if (paragraph.length) html.push(`<p>${markdownCellHtml(paragraph.join('\n'))}</p>`)
+    paragraph = []
+  }
+  const flushItem = () => {
+    const list = lists.at(-1)
+    if (list?.text.length) html.push(markdownCellHtml(list.text.join('\n')))
+    if (list) list.text = []
+  }
+  const closeLists = depth => {
+    while (lists.length > depth) {
+      flushItem()
+      html.push(`</li></${lists.pop().tag}>`)
+    }
+  }
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]
+    const indent = line.match(/^[ \t]*/)[0]
+    if (indent.includes('\t')) fail(index, 'tab indentation')
+    if (!line.trim()) {
+      flushParagraph()
+      blank = true
+      continue
+    }
+    const wasBlank = blank
+    blank = false
+    if (!lists.length && !paragraph.length && indent.length >= 4) fail(index, 'indented code block')
+    const table = tableAt.get(index)
+    if (table) {
+      if (lists.length && indent.length >= lists.at(-1).content) fail(index, 'table inside a list item')
+      flushParagraph()
+      closeLists(0)
+      html.push(markdownPipeTableToHtml(table))
+      index += table.rows.length + 1
+      continue
+    }
+    if (paragraph.length && isSetextUnderline(line)) fail(index, 'setext heading; headings must use #')
+    if (isListItemHeading(line)) fail(index, 'heading inside a list item')
+    const item = MARKDOWN_THEMATIC_BREAK.test(line) ? undefined : line.match(MARKDOWN_LIST_ITEM)
+    if (item) {
+      if ((item[3]?.length ?? 0) > 4) fail(index, 'list item content is indented code')
+      const tag = /\d/.test(item[2]) ? 'ol' : 'ul'
+      const marker = item[2].at(-1)
+      const content = indent.length + item[2].length + (item[3]?.length ?? 1)
+      flushParagraph()
+      while (lists.length) {
+        const list = lists.at(-1)
+        if (indent.length >= list.content || (indent.length === list.indent && tag === list.tag)) break
+        if (indent.length > list.indent) fail(index, 'ambiguous list item indentation')
+        closeLists(lists.length - 1)
+      }
+      const list = lists.at(-1)
+      if (list && indent.length === list.indent && tag === list.tag && marker !== list.marker) fail(index, 'list marker changes, which starts a new list')
+      flushItem()
+      if (list && indent.length === list.indent && tag === list.tag) {
+        html.push('</li><li>')
+        list.content = content
+      } else {
+        html.push(`<${tag}><li>`)
+        lists.push({ indent: indent.length, content, tag, marker, text: [] })
+      }
+      lists.at(-1).text.push(item[4] ?? '')
+      continue
+    }
+    if (lists.length && wasBlank) {
+      while (lists.length && indent.length < lists.at(-1).content) closeLists(lists.length - 1)
+    }
+    if (lists.length) {
+      const { content } = lists.at(-1)
+      const inner = indent.length >= content ? line.slice(content) : line
+      if ([MARKDOWN_ATX_HEADING, MARKDOWN_THEMATIC_BREAK, MARKDOWN_HTML_BLOCK].some(pattern => pattern.test(inner))) {
+        if (inner !== line) fail(index, 'unsupported block inside a list item')
+        closeLists(0)
+      } else {
+        lists.at(-1).text.push(line.trim())
+        continue
+      }
+    }
+    const heading = markdownHeading(line)
+    if (heading) {
+      flushParagraph()
+      html.push(headingHtml(heading, markdownCellHtml(heading.text.trim())))
+    } else if (MARKDOWN_THEMATIC_BREAK.test(line)) {
+      flushParagraph()
+      html.push('<hr>')
+    } else if (MARKDOWN_HTML_BLOCK.test(line)) {
+      fail(index, 'raw HTML block in the Markdown source')
+    } else if (!paragraph.length && indent.length >= 4) {
+      fail(index, 'indented code block')
+    } else {
+      paragraph.push(line.trim())
+    }
+  }
+  flushParagraph()
+  closeLists(0)
+  return html.join('\n')
+}
+
+/** Parse the Markdown copy of Cohere's deprecations page; the section rules stay in parseCohereDeprecations. */
+export function parseCohereDeprecationsMarkdown(markdown, sourceUrl = PROVIDERS.cohere.deprecationsUrl) {
+  if (typeof markdown !== 'string' || !markdown.trim()) throw new Error('cohere deprecations page is empty')
+  return parseCohereDeprecations(cohereMarkdownToHtml(markdown), sourceUrl)
 }
 
 const MAX_MODEL_PAGES = 20
@@ -1493,6 +2605,167 @@ async function fetchPaginatedCohereModels(config, headers, fetchImpl) {
   throw new Error('cohere models endpoint pagination failed')
 }
 
+export const ANTHROPIC_LIFECYCLES = ['active', 'deprecated', 'retired']
+export const ANTHROPIC_MODELS_PAGE_SIZE = 1000
+const RFC3339_DATE_TIME = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/
+
+function anthropicApiDate(value, id, field) {
+  if (value === null) return undefined
+  const match = typeof value === 'string' ? value.match(RFC3339_DATE_TIME) : null
+  let time = Number.NaN
+  try {
+    if (match && assertIsoDate(match[1])) time = Date.parse(value)
+  } catch {}
+  if (Number.isNaN(time)) throw new Error(`anthropic models response entry ${id} has an unparseable ${field}: ${JSON.stringify(value)}`)
+  return { date: new Date(time).toISOString().slice(0, 10), raw: value }
+}
+
+function anthropicModelLifecycle(row, id) {
+  for (const field of ['lifecycle', 'deprecated_at', 'retires_at']) {
+    if (!Object.hasOwn(row, field)) throw new Error(`anthropic models response entry ${id} has no ${field} field`)
+  }
+  if (!ANTHROPIC_LIFECYCLES.includes(row.lifecycle)) {
+    throw new Error(`anthropic models response entry ${id} has an unrecognised lifecycle: ${JSON.stringify(row.lifecycle)}`)
+  }
+  const deprecated = anthropicApiDate(row.deprecated_at, id, 'deprecated_at')
+  const retires = anthropicApiDate(row.retires_at, id, 'retires_at')
+  if (row.lifecycle === 'active' && deprecated) {
+    throw new Error(`anthropic models response entry ${id} is active but has deprecated_at ${row.deprecated_at}`)
+  }
+  if (row.lifecycle !== 'active' && !deprecated) throw new Error(`anthropic models response entry ${id} is ${row.lifecycle} without deprecated_at`)
+  if (deprecated && retires && retires.date < deprecated.date) {
+    throw new Error(`anthropic models response entry ${id} retires before it was deprecated: ${row.retires_at} < ${row.deprecated_at}`)
+  }
+  return { id, lifecycle: row.lifecycle, deprecated, retires }
+}
+
+/** Parse one page of the models API. A listing fault throws; a row whose lifecycle fields fail keeps its id and carries the error. */
+export function parseAnthropicModelsPage(body) {
+  const page = parseModelsPage(body, 'anthropic')
+  const parsed = typeof body === 'string' ? JSON.parse(body) : body
+  if (Array.isArray(parsed) || typeof parsed.has_more !== 'boolean') {
+    throw new Error('anthropic models response must be an object with a data array and a boolean has_more')
+  }
+  const rows = parsed.data.map((row, index) => {
+    const id = page.ids[index]
+    if (!MODEL_ID_PATTERN.test(id)) throw new Error(`anthropic models response contains an invalid model id: ${id}`)
+    try {
+      return anthropicModelLifecycle(row, id)
+    } catch (error) {
+      return { id, lifecycle: row.lifecycle, error: error.message }
+    }
+  })
+  return { ...page, rows }
+}
+
+/** Parse one page of the models API with lifecycle fields; any undocumented lifecycle shape throws. */
+export function parseAnthropicModelsLifecyclePage(body) {
+  const { rows, ...page } = parseAnthropicModelsPage(body)
+  const failed = rows.find(row => row.error)
+  if (failed) throw new Error(failed.error)
+  return { ...page, models: rows }
+}
+
+/** Every listed id except an explicitly retired one feeds the merge; the lifecycle rows feed only the cross-check and drop out when any row fails. */
+export function anthropicModelsResult(rows) {
+  const failed = rows.filter(row => row.error)
+  const more = failed.length > 1 ? ` (and ${failed.length - 1} more ${failed.length === 2 ? 'entry' : 'entries'})` : ''
+  return {
+    currentIds: rows.filter(row => row.lifecycle !== 'retired').map(row => row.id),
+    models: failed.length ? undefined : rows,
+    lifecycleFailure: failed.length ? `${failed[0].error}${more}` : undefined,
+  }
+}
+
+/** The models API list URL that asks for every lifecycle stage, as the official SDKs encode the array. */
+export function anthropicModelsListUrl(modelsUrl) {
+  const url = new URL(modelsUrl)
+  for (const name of ['lifecycle', 'lifecycle[]', 'limit', 'after_id', 'before_id']) url.searchParams.delete(name)
+  for (const lifecycle of ANTHROPIC_LIFECYCLES) url.searchParams.append('lifecycle[]', lifecycle)
+  url.searchParams.set('limit', String(ANTHROPIC_MODELS_PAGE_SIZE))
+  return url.toString()
+}
+
+async function fetchAnthropicModels(config, headers, fetchImpl) {
+  const firstPage = anthropicModelsListUrl(config.modelsUrl)
+  const models = []
+  const seen = new Set()
+  let url = firstPage
+  let cursor
+  for (let page = 1; page <= MAX_MODEL_PAGES; page++) {
+    const parsed = parseAnthropicModelsPage(await fetchBody(url, headers, config.publisher, fetchImpl))
+    for (const model of parsed.rows) {
+      if (seen.has(model.id)) throw new Error(`anthropic models response contains duplicate model id across pages: ${model.id}`)
+      seen.add(model.id)
+      models.push(model)
+    }
+    if (!parsed.hasMore) return models
+    if (page === MAX_MODEL_PAGES) throw new Error(`anthropic models endpoint exceeded pagination cap of ${MAX_MODEL_PAGES} pages`)
+    if (!parsed.lastId) throw new Error('anthropic models response has_more is true without a last_id')
+    if (parsed.lastId === cursor) throw new Error('anthropic models pagination cursor did not advance')
+    cursor = parsed.lastId
+    url = nextPageUrl(firstPage, 'after_id', cursor)
+  }
+  throw new Error('anthropic models endpoint pagination failed')
+}
+
+/** Compare models API lifecycle rows with the deprecations page. The page is kept; disagreements are only reported. */
+export function compareAnthropicLifecycle(deprecations, apiModels) {
+  const counts = { active: 0, deprecated: 0, retired: 0 }
+  const pageIndex = new Map()
+  for (const record of deprecations) {
+    for (const key of [record.id, ...(record.aliases ?? [])]) {
+      if (!pageIndex.has(key)) pageIndex.set(key, record)
+    }
+  }
+  const conflicts = []
+  const apiIds = new Set(apiModels.map(model => model.id))
+  for (const model of apiModels) {
+    counts[model.lifecycle]++
+    const base = { publisher: 'anthropic', via: 'models-api', id: model.id, lifecycle: model.lifecycle, deprecated: model.deprecated, retires: model.retires }
+    const record = pageIndex.get(model.id)
+    if (!record) {
+      if (model.lifecycle !== 'active') conflicts.push({ ...base, field: 'uncovered' })
+      continue
+    }
+    const state = anthropicPageStates.get(record)
+    if (state && state !== model.lifecycle) conflicts.push({ ...base, field: 'lifecycle', page: { state } })
+    if ((record.announced ?? null) !== (model.deprecated?.date ?? null)) conflicts.push({ ...base, field: 'deprecated', page: { announced: record.announced } })
+    const pageRetirement = record.date_precision === 'tentative' && !(model.lifecycle === 'active' && model.retires) ? undefined : record.shutdown
+    if ((pageRetirement ?? null) !== (model.retires?.date ?? null)) {
+      conflicts.push({ ...base, field: 'retirement', page: { shutdown: record.shutdown, date_precision: record.date_precision } })
+    }
+  }
+  for (const record of deprecations) {
+    const state = anthropicPageStates.get(record)
+    if (!['active', 'deprecated'].includes(state) || [record.id, ...(record.aliases ?? [])].some(id => apiIds.has(id))) continue
+    conflicts.push({ publisher: 'anthropic', via: 'models-api', id: record.id, field: 'missing', page: { state } })
+  }
+  return { counts, conflicts }
+}
+
+const apiDateLabel = value => value ? value.raw : 'null'
+
+/** One line for a publisher source conflict, as the semantic diff and the refresh notices print it. */
+export function providerSourceConflictSummary(conflict) {
+  if (conflict.reason === 'cross-check-failed') {
+    return `${conflict.publisher} models API cross-check failed: ${conflict.message}; the deprecations page was used without it`
+  }
+  const label = `${conflict.publisher} models API ${conflict.id}`
+  if (conflict.field === 'missing') return `${label}: ${conflict.page.state} on the deprecations page but not returned by the API; page kept`
+  if (conflict.field === 'uncovered') {
+    return `${label}: ${conflict.lifecycle} (deprecated_at ${apiDateLabel(conflict.deprecated)}, retires_at ${apiDateLabel(conflict.retires)}) but not on the deprecations page; API dates not applied`
+  }
+  let detail
+  if (conflict.field === 'lifecycle') detail = `lifecycle ${conflict.lifecycle} on the API, ${conflict.page.state} on the deprecations page`
+  else if (conflict.field === 'deprecated') detail = `deprecated_at ${apiDateLabel(conflict.deprecated)} on the API, deprecated ${conflict.page.announced ?? 'not set'} on the deprecations page`
+  else {
+    const page = conflict.page.shutdown === undefined ? 'not set' : `${conflict.page.shutdown}${conflict.page.date_precision ? ` (${conflict.page.date_precision})` : ''}`
+    detail = `retires_at ${apiDateLabel(conflict.retires)} on the API, retirement ${page} on the deprecations page`
+  }
+  return `${label}: ${detail}; page kept`
+}
+
 function clone(value) {
   return JSON.parse(JSON.stringify(value))
 }
@@ -1564,9 +2837,11 @@ export function mergeFeed(committed, { deprecations = [], currentIds = null, cur
     index = identityIndex(models)
     return model
   }
+  const datedSnapshot = id => provider.publisher === 'openai' && /-(?:19|20)\d{2}-\d{2}-\d{2}$/.test(id ?? '')
   const absorb = (target, other, aliases) => {
     if (target === other) return
     if (committedIds.has(other.id)) throw new Error(`deprecation alias for ${target.id} conflicts with canonical model id ${other.id}`)
+    if (datedSnapshot(target.id) || datedSnapshot(other.id)) throw new Error(`deprecation rows would fold ${other.id} into ${target.id}, but an OpenAI dated snapshot is always its own entry`)
     aliases.add(other.id)
     for (const alias of other.aliases ?? []) aliases.add(alias)
     const metadata = new Set(['announced', 'shutdown', 'date_precision', 'replacement', 'replacement_options', 'replacement_note', 'source'])
@@ -1587,17 +2862,77 @@ export function mergeFeed(committed, { deprecations = [], currentIds = null, cur
     index = identityIndex(models)
   }
 
+  const lifecycleFields = ['announced', 'shutdown', 'date_precision', 'replacement', 'replacement_options', 'replacement_note']
+  // Notes and option order are presentation; dates, precision, and replacement targets decide a conflict.
+  const lifecycleKey = record => JSON.stringify([record.announced, record.shutdown, record.date_precision, record.replacement, [...(record.replacement_options ?? [])].sort()].map(value => value ?? null))
+  const lifecycleApplied = new Map()
+  const noteLifecycle = (model, record, indirect) => {
+    const previous = lifecycleApplied.get(model)
+    if (previous && (previous.indirect || indirect) && previous.key !== lifecycleKey(record)) {
+      throw new Error(`deprecation rows give ${model.id} conflicting lifecycles via ${previous.recordId} and ${record.id}`)
+    }
+    lifecycleApplied.set(model, { key: lifecycleKey(record), indirect: indirect || previous?.indirect, recordId: record.id })
+  }
+  const familyAliasOf = (snapshot, alias) => datedSnapshot(snapshot) && snapshot.slice(0, -11) === alias
+  const familyRows = new Map()
   for (const record of deprecations) {
+    const alias = record.id?.slice(0, -11)
+    if (!familyAliasOf(record.id, alias) || !(record.aliases ?? []).includes(alias)) continue
+    if ([record.replacement, ...(record.replacement_options ?? [])].some(token => token === alias || familyAliasOf(token, alias))) {
+      throw new Error(`deprecation row for ${record.id} names its family alias ${alias} as the replacement`)
+    }
+    familyRows.set(alias, [...(familyRows.get(alias) ?? []), record])
+  }
+  // A family alias shared by snapshot rows follows the earliest shutdown, or the newest snapshot when the lifecycles agree.
+  const splitAliases = new Map()
+  for (const [alias, rows] of familyRows) {
+    if (rows.length < 2) continue
+    const ids = rows.map(row => row.id).join(', ')
+    if (!committedIds.has(alias) && deprecations.some(record => record.id === alias)) throw new Error(`deprecation rows for ${ids} share their family alias ${alias} beside its own row`)
+    let owner = rows.reduce((newest, row) => row.id > newest.id ? row : newest)
+    if (new Set(rows.map(lifecycleKey)).size > 1) {
+      const first = rows.reduce((min, row) => row.shutdown < min ? row.shutdown : min, rows[0].shutdown)
+      const earliest = rows.filter(row => row.shutdown === first)
+      if (!first || earliest.length !== 1) throw new Error(`deprecation rows for ${ids} give their family alias ${alias} different lifecycles with no single earliest shutdown`)
+      owner = earliest[0]
+    }
+    splitAliases.set(alias, { owner: owner.id, members: new Set(rows.map(row => row.id)) })
+  }
+  const anthropicApplied = new Map()
+  // An uncommitted family alias's own row merges after its snapshot row, so row order cannot decide whether it is an alias.
+  const mergeOrder = [...deprecations].sort((a, b) => Number(familyRows.has(a.id) && !committedIds.has(a.id)) - Number(familyRows.has(b.id) && !committedIds.has(b.id)))
+
+  for (const record of mergeOrder) {
     let target = locate(record.id)
     if (!target) target = add({ id: record.id })
+    if (target.id !== record.id && datedSnapshot(record.id)) {
+      throw new Error(`deprecation row for OpenAI snapshot ${record.id} reaches ${target.id} through an alias, but a dated snapshot is always its own entry`)
+    }
 
     const canonicalId = target.id
     const aliases = new Set(target.aliases ?? [])
+    const familyAliases = []
     for (const alias of [record.id, ...(record.aliases ?? [])]) {
       if (!alias || alias === canonicalId) continue
+      const split = splitAliases.get(alias)
+      if (split?.members.has(record.id) && split.owner !== record.id) continue
       const owner = locate(alias)
+      if (split?.owner === record.id && owner && owner !== target && split.members.has(owner.id)) {
+        owner.aliases = owner.aliases.filter(value => value !== alias)
+        if (!owner.aliases.length) delete owner.aliases
+        notice(`notice: ${provider.publisher} alias ${alias} moved from ${owner.id} to ${target.id}`)
+        aliases.add(alias)
+        continue
+      }
+      if (owner && owner !== target && owner.id === alias && familyAliasOf(record.id, alias)) {
+        familyAliases.push(owner)
+        continue
+      }
       if (committedIds.has(alias) || (owner && owner !== target && owner.id === alias)) {
         throw new Error(`deprecation alias ${alias} for ${canonicalId} conflicts with a canonical model id`)
+      }
+      if (owner && owner !== target && lifecycleApplied.has(owner) && lifecycleApplied.get(owner).key !== lifecycleKey(record)) {
+        throw new Error(`deprecation row for ${record.id} would join ${owner.id} through alias ${alias} with a different lifecycle`)
       }
       if (owner && owner !== target) absorb(target, owner, aliases)
       aliases.add(alias)
@@ -1605,15 +2940,23 @@ export function mergeFeed(committed, { deprecations = [], currentIds = null, cur
     const anthropicStatus = provider.publisher === 'anthropic'
       ? anthropicStatusStates.get(record)
       : undefined
+    const anthropicPrior = anthropicApplied.get(target)
     if (anthropicStatus) {
-      if (anthropicStatus === 'active') {
-        for (const field of ['announced', 'shutdown', 'date_precision', 'replacement', 'replacement_options', 'replacement_note']) delete target[field]
-        if (record.shutdown !== undefined) target.shutdown = record.shutdown
-        if (record.date_precision !== undefined) target.date_precision = record.date_precision
-      } else {
-        for (const field of ['announced', 'shutdown', 'date_precision']) delete target[field]
-        target.announced = record.announced
-        if (record.shutdown !== undefined) target.shutdown = record.shutdown
+      // Rows reaching one entry follow the parser's rules for a status row and an announcement naming the same id.
+      if (anthropicPrior?.announcement) assertAnthropicStatusMatchesAnnouncement(record.id, anthropicStatus, record, anthropicPrior.announcement)
+      else if (anthropicPrior && ['state', 'announced', 'shutdown', 'date_precision'].some(field => (field === 'state' ? anthropicStatus : record[field]) !== anthropicPrior[field])) {
+        throw new Error(`anthropic model status rows give ${target.id} conflicting lifecycles via ${anthropicPrior.recordId} and ${record.id}`)
+      } else if (!anthropicPrior) {
+        anthropicApplied.set(target, { recordId: record.id, state: anthropicStatus, announced: record.announced, shutdown: record.shutdown, date_precision: record.date_precision })
+        if (anthropicStatus === 'active') {
+          for (const field of ['announced', 'shutdown', 'date_precision', 'replacement', 'replacement_options', 'replacement_note']) delete target[field]
+          if (record.shutdown !== undefined) target.shutdown = record.shutdown
+          if (record.date_precision !== undefined) target.date_precision = record.date_precision
+        } else {
+          for (const field of ['announced', 'shutdown', 'date_precision']) delete target[field]
+          target.announced = record.announced
+          if (record.shutdown !== undefined) target.shutdown = record.shutdown
+        }
       }
       if (target.source === undefined && record.source !== undefined) target.source = record.source
       if (aliases.size) target.aliases = [...aliases].filter(alias => alias !== canonicalId)
@@ -1623,12 +2966,27 @@ export function mergeFeed(committed, { deprecations = [], currentIds = null, cur
       index = identityIndex(models)
       continue
     }
+    if (provider.publisher === 'anthropic') {
+      if (anthropicPrior?.state) assertAnthropicStatusMatchesAnnouncement(anthropicPrior.recordId, anthropicPrior.state, anthropicPrior, record)
+      anthropicApplied.set(target, { announcement: record })
+    }
     for (const field of ['announced', 'shutdown', 'date_precision', 'replacement', 'replacement_options', 'replacement_note']) delete target[field]
     Object.assign(target, clone(record), { id: canonicalId })
     if (aliases.size) target.aliases = [...aliases].filter(alias => alias !== canonicalId)
     else delete target.aliases
+    noteLifecycle(target, record, record.id !== target.id)
     confirmed.add(target.id)
     deprecationConfirmed.add(target.id)
+    // An OpenAI row naming a snapshot and its undated family id dates both entries and joins neither.
+    for (const family of familyAliases) {
+      noteLifecycle(family, record, true)
+      for (const field of lifecycleFields) delete family[field]
+      for (const [field, value] of Object.entries(clone(record))) {
+        if (field !== 'id' && field !== 'aliases') family[field] = value
+      }
+      confirmed.add(family.id)
+      deprecationConfirmed.add(family.id)
+    }
     index = identityIndex(models)
   }
 
@@ -1639,8 +2997,9 @@ export function mergeFeed(committed, { deprecations = [], currentIds = null, cur
     for (const alias of model.aliases ?? []) {
       if (alias === model.id) continue
       const owner = locate(alias)
+      const aliasSource = provider.publisher === 'anthropic' || currentIds === null ? 'model page' : 'endpoint'
       if (committedIds.has(alias) || (owner && owner !== target && owner.id === alias)) {
-        throw new Error(`${provider.publisher === 'anthropic' ? 'model page' : 'endpoint'} alias ${alias} for ${model.id} conflicts with a canonical model id`)
+        throw new Error(`${aliasSource} alias ${alias} for ${model.id} conflicts with a canonical model id`)
       }
       if (owner && owner !== target) {
         owner.aliases = owner.aliases.filter(value => value !== alias)
@@ -1712,6 +3071,27 @@ const fixtureNames = {
     '{provider}/deprecations.htm',
     '{provider}/deprecations.md',
   ],
+  deprecationsPage: ['{provider}-deprecations-page.html'],
+}
+
+const asRecords = parse => (...args) => ({ records: parse(...args) })
+
+// The HTML page parsers that pass on their live pages; Google's page is a script shell with no tables.
+const DEPRECATIONS_PARSERS = {
+  openai: { markdown: asRecords(parseOpenAIDeprecationsMarkdown), html: asRecords(parseOpenAIDeprecations) },
+  anthropic: { markdown: asRecords(parseAnthropicDeprecations), html: asRecords(parseAnthropicDeprecationsHtml) },
+  google: { markdown: asRecords(parseGoogleDeprecations) },
+  mistral: { markdown: parseMistralDeprecationsMarkdown, html: parseMistralDeprecationsHtml },
+  cohere: { markdown: asRecords(parseCohereDeprecationsMarkdown), html: asRecords(parseCohereDeprecations) },
+}
+
+/** The fixture path for an optional source, or undefined when the directory has none. */
+function optionalFixture(dir, provider, kind) {
+  for (const template of fixtureNames[kind] ?? []) {
+    const candidate = path.join(path.resolve(dir), template.replace('{provider}', provider))
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate
+  }
+  return undefined
 }
 
 export function findFixture(dir, provider, kind) {
@@ -1727,37 +3107,35 @@ export function findFixture(dir, provider, kind) {
   throw new Error(`missing ${provider} ${kind} fixture in ${dir}`)
 }
 
-async function fetchBody(url, headers, provider, fetchImpl = globalThis.fetch) {
-  if (typeof fetchImpl !== 'function') throw new Error('this Node runtime has no built-in fetch')
-  let response
-  try {
-    // Providers geo-localize without Accept-Language; the date parsers are English-only.
-    response = await fetchImpl(url, { headers: { 'accept-language': 'en', ...headers } })
-  } catch (error) {
-    throw new Error(`${provider} fetch failed for ${url}: ${error.message}`)
-  }
-  if (!response.ok) {
-    let detail = ''
-    try { detail = (await response.text()).trim().slice(0, 300) } catch {}
-    throw new Error(`${provider} fetch failed for ${url}: HTTP ${response.status}${detail ? ` - ${detail}` : ''}`)
-  }
-  const body = await response.text()
-  if (!body.trim()) throw new Error(`${provider} fetch returned an empty response for ${url}`)
-  return body
+function fetchBody(url, headers, provider, fetchImpl = globalThis.fetch) {
+  return fetchBoundedBody(url, provider, fetchImpl, { headers })
 }
 
 /** Load and parse both source classes for one provider. */
 export async function loadProviderSources(config, options = {}) {
   const { fixtures, env = process.env, fetchImpl = globalThis.fetch, notice = console.error } = options
+  const strict = strictCrossChecks(env)
+  let crossCheckFailure
   let currentIds = null
   let endpointAvailable = false
   let currentModels = []
   let deprecatedIds = []
+  let anthropicLifecycle
+  const useAnthropicModels = (rows, redact = message => message) => {
+    const result = anthropicModelsResult(rows)
+    currentIds = result.currentIds
+    anthropicLifecycle = result.models
+    if (result.lifecycleFailure === undefined) return
+    if (strict) throw new Error(redact(result.lifecycleFailure))
+    crossCheckFailure = redact(result.lifecycleFailure)
+  }
 
   if (fixtures) {
     const modelFixture = findFixture(fixtures, config.publisher, 'models')
     const modelBody = fs.readFileSync(modelFixture, 'utf8')
-    if (config.publisher === 'mistral') {
+    if (config.publisher === 'anthropic') {
+      useAnthropicModels(parseAnthropicModelsPage(modelBody).rows)
+    } else if (config.publisher === 'mistral') {
       const parsed = parseMistralModelsResponse(modelBody)
       currentIds = parsed.ids
       currentModels = parsed.models
@@ -1794,6 +3172,15 @@ export async function loadProviderSources(config, options = {}) {
         const parsed = await fetchPaginatedCohereModels(config, headers, fetchImpl)
         currentIds = parsed.ids
         deprecatedIds = parsed.deprecatedIds
+      } else if (config.publisher === 'anthropic') {
+        const redact = message => message.split(key).join('[redacted]')
+        let rows
+        try {
+          rows = await fetchAnthropicModels(config, headers, fetchImpl)
+        } catch (error) {
+          throw new Error(redact(error.message))
+        }
+        useAnthropicModels(rows, redact)
       } else {
         currentIds = await fetchPaginatedModels(config, headers, fetchImpl)
       }
@@ -1801,29 +3188,34 @@ export async function loadProviderSources(config, options = {}) {
     }
   }
 
-  let html
-  let fixturePath
-  if (fixtures) {
-    fixturePath = findFixture(fixtures, config.publisher, 'deprecations')
-    html = fs.readFileSync(fixturePath, 'utf8')
-    notice(`notice: ${config.publisher} deprecations fixture: ${path.relative(process.cwd(), fixturePath)}`)
-  } else {
-    html = await fetchBody(config.deprecationsUrl, {}, config.publisher, fetchImpl)
+  const parsers = DEPRECATIONS_PARSERS[config.publisher] ?? { markdown: body => ({ records: parseDeprecationsHtml(body, config.deprecationsUrl, config.publisher) }) }
+  const parseOptions = { now: options.now }
+  const readFixture = (file, what) => {
+    notice(`notice: ${config.publisher} ${what} fixture: ${path.relative(process.cwd(), file)}`)
+    return fs.readFileSync(file, 'utf8')
   }
-
-  const mistral = config.publisher === 'mistral' ? parseMistralDeprecations(html, config.deprecationsUrl) : undefined
-  const deprecations = config.publisher === 'openai'
-    ? parseOpenAIDeprecations(html, config.deprecationsUrl)
-    : config.publisher === 'google'
-      ? parseGoogleDeprecations(html, config.deprecationsUrl)
-      : config.publisher === 'anthropic'
-        ? parseAnthropicDeprecations(html, config.deprecationsUrl)
-        : config.publisher === 'mistral'
-          ? mistral.records
-          : config.publisher === 'cohere'
-            ? parseCohereDeprecations(html, config.deprecationsUrl)
-            : parseDeprecationsHtml(html, config.deprecationsUrl, config.publisher)
-  const skipped = mistral?.skipped ?? []
+  const markdownFixture = fixtures ? findFixture(fixtures, config.publisher, 'deprecations') : undefined
+  const markdownUrl = config.deprecationsFetchUrl ?? config.deprecationsUrl
+  let mistralMarkdownBody
+  const markdown = {
+    url: markdownFixture ?? markdownUrl,
+    load: async () => {
+      const body = markdownFixture ? readFixture(markdownFixture, 'deprecations') : await fetchBody(markdownUrl, {}, config.publisher, fetchImpl)
+      if (config.publisher === 'mistral') mistralMarkdownBody = body
+      return body
+    },
+    parse: body => parsers.markdown(body, config.deprecationsUrl, parseOptions),
+  }
+  const pageFixture = fixtures ? optionalFixture(fixtures, config.publisher, 'deprecationsPage') : undefined
+  const pageUrl = parsers.html && (fixtures ? pageFixture : config.deprecationsPageUrl)
+  const page = pageUrl && {
+    url: pageUrl,
+    load: async () => pageFixture ? readFixture(pageFixture, 'deprecations page') : fetchBody(pageUrl, {}, config.publisher, fetchImpl),
+    parse: body => parsers.html(body, config.deprecationsUrl, parseOptions),
+  }
+  const representations = await readPageSource({ via: `${config.publisher} deprecations`, markdown, html: page, env, notice })
+  const deprecations = representations.result.records
+  const skipped = representations.result.skipped ?? []
   for (const row of skipped) {
     notice(`notice: ${config.publisher} skipped ${row.model} (version ${row.version || 'not listed'}): no API id`)
   }
@@ -1833,5 +3225,20 @@ export async function loadProviderSources(config, options = {}) {
     notice(`notice: ${config.publisher} models endpoint flags ${id} as deprecated without a dated announcement`)
   }
   if (config.publisher === 'anthropic') currentModels = await loadAnthropicModelPages(config, { fixtures, fetchImpl })
-  return { currentIds, currentModels, endpointAvailable, deprecations, skipped, undatedDeprecatedIds }
+  if (config.publisher === 'mistral' && currentIds === null && representations.representation === 'markdown' && mistralMarkdownBody !== undefined) {
+    const deprecatedModelIds = new Set(deprecations.flatMap(record => [record.id, ...(record.aliases ?? [])]))
+    currentModels = parseMistralActiveModelsMarkdown(mistralMarkdownBody, deprecatedModelIds)
+  }
+  const sourceConflicts = [...representations.conflicts]
+  if (crossCheckFailure) {
+    notice(`warning: anthropic models API cross-check failed: ${crossCheckFailure}`)
+    sourceConflicts.push({ via: 'models-api', publisher: config.publisher, reason: 'cross-check-failed', message: crossCheckFailure })
+  }
+  if (anthropicLifecycle) {
+    const { counts, conflicts } = compareAnthropicLifecycle(deprecations, anthropicLifecycle)
+    for (const conflict of conflicts) notice(`notice: ${providerSourceConflictSummary(conflict)}`)
+    notice(`notice: anthropic models API lifecycle: ${counts.active} active, ${counts.deprecated} deprecated, ${counts.retired} retired; ${conflicts.length} conflicts with the deprecations page`)
+    sourceConflicts.push(...conflicts)
+  }
+  return { currentIds, currentModels, endpointAvailable, deprecations, skipped, undatedDeprecatedIds, sourceConflicts }
 }

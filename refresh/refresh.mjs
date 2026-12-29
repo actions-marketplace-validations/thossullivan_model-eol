@@ -4,10 +4,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseCliArgs } from '../lib/cli.mjs'
+import { strictCrossChecks } from './cross-checks.mjs'
 import { compareFeeds, renderSemanticDiff } from './diff.mjs'
 import {
   DISTRIBUTORS,
   loadDistributorSource,
+  materializeAmazonBedrockModels,
   mergeDistributions,
   sourceConflictSummary,
 } from './distributors.mjs'
@@ -16,12 +18,13 @@ import {
   loadProviderSources,
   mergeFeed,
 } from './providers.mjs'
-import { validateFeed } from '../lib/validate-feed.mjs'
+import { assertValidFeedDocument } from '../lib/validate-document.mjs'
 
 const THIS_FILE = fileURLToPath(import.meta.url)
 const ROOT = path.join(path.dirname(THIS_FILE), '..')
 const COMMITTED_FEEDS = path.join(ROOT, 'feeds')
 const AMAZON_PROVIDER = { publisher: 'amazon', feedFile: 'amazon.json' }
+export const PARTIAL_EXIT_CODE = 4
 
 export function parseRefreshArgs(argv = process.argv.slice(2)) {
   const { values } = parseCliArgs({
@@ -32,6 +35,8 @@ export function parseRefreshArgs(argv = process.argv.slice(2)) {
       check: { type: 'boolean' },
       out: { type: 'string' },
       fixtures: { type: 'string' },
+      'allow-partial': { type: 'boolean' },
+      report: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
     help: 'node refresh/refresh.mjs --help',
@@ -43,6 +48,8 @@ export function parseRefreshArgs(argv = process.argv.slice(2)) {
     check: values.check ?? false,
     out: values.out ?? path.join(ROOT, 'feeds'),
     fixtures: values.fixtures,
+    allowPartial: values['allow-partial'] ?? false,
+    report: values.report,
     help: values.help ?? false,
   }
 
@@ -68,15 +75,21 @@ export function parseRefreshArgs(argv = process.argv.slice(2)) {
   options.providers = options.provider === 'all' ? ['openai', 'anthropic', 'google', 'mistral', 'cohere'] : [options.provider]
   options.out = path.resolve(options.out)
   if (options.fixtures) options.fixtures = path.resolve(options.fixtures)
+  if (options.report !== undefined) {
+    if (!options.report) throw new Error('--report needs a file path')
+    options.report = path.resolve(options.report)
+  }
   return options
 }
 
 export function usage() {
   return [
-    'Usage: node refresh/refresh.mjs [--provider openai|anthropic|google|mistral|cohere|all] [--distributor aws-bedrock[,vertex-ai,azure-ai-foundry]] [--check] [--out feeds/] [--fixtures DIR]',
+    'Usage: node refresh/refresh.mjs [--provider openai|anthropic|google|mistral|cohere|all] [--distributor aws-bedrock[,vertex-ai,azure-ai-foundry]] [--check] [--out feeds/] [--fixtures DIR] [--allow-partial] [--report FILE]',
     '',
     '--distributor accepts comma-separated values and may run standalone against committed publisher feeds, or compose with --provider.',
     '--check exits 0 when the semantic diff is empty, 3 when it has changes, and 1 on failure.',
+    `--allow-partial keeps a failed source's committed entries, refreshes the healthy sources, and exits ${PARTIAL_EXIT_CODE}; when every source fails it writes nothing and fails as it would without the flag.`,
+    '--report FILE writes a JSON summary: status, changed, written, refreshed sources, and held_back sources with their errors.',
   ].join('\n')
 }
 
@@ -93,7 +106,14 @@ function readCommitted(provider) {
 }
 
 export function validateGeneratedFeeds(generated) {
-  const failures = generated.flatMap(item => validateFeed(item.feed).map(error => `${item.provider.feedFile}: ${error.path}: ${error.message}`))
+  const failures = generated.flatMap(item => {
+    try {
+      assertValidFeedDocument(item.feed, item.provider.feedFile)
+      return []
+    } catch (error) {
+      return [error.message]
+    }
+  })
   if (failures.length) throw new Error(`generated feed validation failed:\n${failures.join('\n')}`)
 }
 
@@ -103,9 +123,8 @@ export async function generateProviderFeed(providerName, options = {}) {
   const committed = readCommitted(provider)
   const sourceProvider = {
     ...provider,
-    // The committed feed is the source of truth for the docs URL. The
-    // constant is only a fallback for a feed that predates this tool.
-    deprecationsUrl: committed.source ?? provider.deprecationsUrl,
+    // The constant wins so a moved docs page reaches the feed at the next regeneration.
+    deprecationsUrl: provider.deprecationsUrl ?? committed.source,
   }
   const sources = await loadProviderSources(sourceProvider, options)
   const merged = mergeFeed(committed, {
@@ -122,6 +141,7 @@ export async function generateProviderFeed(providerName, options = {}) {
     unconfirmedIds: merged.unconfirmedIds,
     skipped: sources.skipped,
     undatedDeprecatedIds: sources.undatedDeprecatedIds,
+    sourceConflicts: sources.sourceConflicts ?? [],
   }
 }
 
@@ -164,18 +184,65 @@ function writeGenerated(items, out) {
   }
 }
 
+export function sourceFailureError(failures) {
+  const lines = failures.map(({ source, error }) => `- ${source}: ${error?.message ?? error}`)
+  const error = new Error(`refresh failed for ${failures.length} source${failures.length === 1 ? '' : 's'}:\n${lines.join('\n')}`)
+  const codes = new Set(failures.map(failure => failure.error?.exitCode ?? 1))
+  const shared = codes.size === 1 ? [...codes][0] : 1
+  error.exitCode = [0, 3, PARTIAL_EXIT_CODE].includes(shared) ? 1 : shared
+  error.failures = failures
+  return error
+}
+
+function writeReport(file, report) {
+  if (!file) return
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const temporary = `${file}.${process.pid}.tmp`
+  fs.writeFileSync(temporary, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
+  fs.renameSync(temporary, file)
+}
+
+function refreshReport({ status, check, written, changed, attempted, failures }) {
+  const failed = new Set(failures.map(failure => failure.source))
+  return {
+    status,
+    check,
+    written,
+    changed,
+    refreshed: attempted.filter(source => !failed.has(source)),
+    held_back: failures.map(({ source, error }) => ({ source, error: String(error?.message ?? error) })),
+  }
+}
+
 export async function run(options) {
+  if (options.report) fs.rmSync(options.report, { force: true })
+  strictCrossChecks(process.env)
   const generated = []
   const generatedTimestamp = process.env.MODEL_EOL_GENERATED
+  const refreshClock = generatedTimestamp ? new Date(generatedTimestamp) : new Date()
   const distributorNames = options.distributors ?? (options.distributor ? String(options.distributor).split(',') : [])
   const shouldRefreshProviders = !distributorNames.length || options.providerSpecified
+  const failures = []
+  const attempted = [...(shouldRefreshProviders ? options.providers : []), ...distributorNames]
   for (const name of options.providers) {
-    generated.push(shouldRefreshProviders
-      ? await generateProviderFeed(name, {
+    if (!shouldRefreshProviders) {
+      generated.push(generateCommittedFeed(name, { generated: generatedTimestamp }))
+      continue
+    }
+    try {
+      generated.push(await generateProviderFeed(name, {
         fixtures: options.fixtures,
         generated: generatedTimestamp,
-      })
-      : generateCommittedFeed(name, { generated: generatedTimestamp }))
+        now: refreshClock,
+      }))
+    } catch (error) {
+      failures.push({ source: name, error })
+      try {
+        generated.push(generateCommittedFeed(name, { generated: generatedTimestamp }))
+      } catch {
+        // The failure is already recorded; without a committed feed the distributor pass skips this publisher.
+      }
+    }
   }
 
   let distributorState
@@ -188,12 +255,24 @@ export async function run(options) {
     }
     distributorState = { unconfirmedDistributions: [], noPublisherFeed: [], sourceConflicts: [], skippedModelCards: [] }
     for (const distributor of distributorNames) {
-      const source = await loadDistributorSource(distributor, { fixtures: options.fixtures })
-      const state = mergeDistributions(generated, {
-        records: source.records,
-        sourceUrl: source.sourceUrl,
-        via: distributor,
-      })
+      let source
+      let state
+      try {
+        source = await loadDistributorSource(distributor, { fixtures: options.fixtures, now: refreshClock })
+        const feedsForMerge = distributor === 'aws-bedrock'
+          ? generated.map(item => (item.provider.publisher === 'amazon'
+              ? { ...item, feed: materializeAmazonBedrockModels(item.feed, source.records) }
+              : item))
+          : generated
+        state = mergeDistributions(feedsForMerge, {
+          records: source.records,
+          sourceUrl: source.sourceUrl,
+          via: distributor,
+        })
+      } catch (error) {
+        failures.push({ source: distributor, error })
+        continue
+      }
       for (const [index, item] of generated.entries()) item.feed = state.feeds[index]
       distributorState.unconfirmedDistributions.push(...state.unconfirmedDistributions)
       distributorState.noPublisherFeed.push(...state.noPublisherFeed)
@@ -203,6 +282,11 @@ export async function run(options) {
     }
   }
 
+  const check = Boolean(options.check)
+  if (failures.length && (!options.allowPartial || failures.length === attempted.length)) {
+    writeReport(options.report, refreshReport({ status: 'failed', check, written: false, changed: false, attempted, failures }))
+    throw sourceFailureError(failures)
+  }
   validateGeneratedFeeds(generated)
 
   const diffs = generated.map((item, index) => {
@@ -213,7 +297,7 @@ export async function run(options) {
       unconfirmed: item.unconfirmedIds,
       unconfirmedDistributions,
       noPublisherFeed,
-      sourceConflicts: index === 0 ? distributorState?.sourceConflicts ?? [] : [],
+      sourceConflicts: [...(item.sourceConflicts ?? []), ...(index === 0 ? distributorState?.sourceConflicts ?? [] : [])],
       skippedModelCards: index === 0 ? distributorState?.skippedModelCards ?? [] : [],
       publisher: item.provider.publisher,
       skipped: item.skipped,
@@ -232,8 +316,10 @@ export async function run(options) {
   const markdown = combinedDiff(diffs)
   process.stdout.write(markdown)
 
-  if (!options.check) writeGenerated(generated, options.out)
-  return { changed, markdown, generated, diffs }
+  if (!check) writeGenerated(generated, options.out)
+  const partial = failures.length > 0
+  writeReport(options.report, refreshReport({ status: partial ? 'partial' : 'ok', check, written: !check, changed, attempted, failures }))
+  return { changed, markdown, generated, diffs, partial, failures }
 }
 
 async function main(argv = process.argv.slice(2)) {
@@ -243,6 +329,11 @@ async function main(argv = process.argv.slice(2)) {
     return 0
   }
   const result = await run(options)
+  if (result.partial) {
+    console.error(sourceFailureError(result.failures).message)
+    console.error(`partial refresh: held back ${result.failures.map(failure => failure.source).join(', ')}; their committed entries are unchanged`)
+    return PARTIAL_EXIT_CODE
+  }
   return options.check && result.changed ? 3 : 0
 }
 
@@ -251,7 +342,7 @@ if (invoked) {
   try {
     process.exitCode = await main()
   } catch (error) {
-    console.error(`refresh failed: ${error.message}`)
+    console.error(error.failures ? error.message : `refresh failed: ${error.message}`)
     process.exitCode = error.exitCode ?? 1
   }
 }

@@ -8,13 +8,15 @@ import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 
 import { applyPlan } from '../lib/apply.mjs'
 import { color, colorEnabled } from '../lib/color.mjs'
 import { assertIsoDate, buildModelPattern, captureWindowFor, findingFromRef, lifecycleFor, loadFeeds } from '../lib/feeds.mjs'
 import { buildPlan } from '../lib/plan.mjs'
-import { formatCheck, formatSchedule } from '../lib/reports.mjs'
-import { parseDiffPath } from '../lib/scanner.mjs'
+import { JsonSchemaRegistry, validateJsonSchema } from '../lib/json-schema.mjs'
+import { formatAlertMarkdown, formatCheck, formatSchedule } from '../lib/reports.mjs'
+import { SKIP_DIRS, changedLinesForTargets, isScannable, parseDiffPath } from '../lib/scanner.mjs'
 import { validateDocument } from '../lib/validate-document.mjs'
 import { PROVIDERS, loadProviderSources, mergeFeed } from '../refresh/providers.mjs'
 import { mergeDistributions, parseAzureModelRetirementScheduleHtml } from '../refresh/distributors.mjs'
@@ -245,6 +247,122 @@ assert(!cyclonedx.components.some(item => item.name === 'gpt-9-ultra-20990101'),
 assert(cyclonedx.metadata?.properties?.some(item => item.name === 'model-eol:generator' && item.value === 'model-eol/inventory-cyclonedx@0.1'), 'CycloneDX records explicit model-eol generator provenance')
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'model-eol-test-'))
+
+// Repository file names, scanned strings, and waiver text are untrusted in every human report.
+const escapeDir = path.join(tempRoot, 'escape-names')
+fs.mkdirSync(path.join(escapeDir, 'waived'), { recursive: true })
+for (const name of ['x\n## injected\n![p](https:example.com).py', 'esc\x1b[2Kok.py', path.join('waived', 'tick`code`.py')]) {
+  fs.writeFileSync(path.join(escapeDir, name), 'MODEL = "o3-deep-research"\n')
+}
+fs.writeFileSync(path.join(escapeDir, 'candidate.py'), 'model = "a` <img src=https://example.com/c.png> `b"\n')
+fs.writeFileSync(path.join(escapeDir, '.model-eol.json'), JSON.stringify({
+  waivers: [{ model: 'o3-deep-research', paths: ['waived/**'], owner: '<img src=x>', reason: 'see [link](https://example.com)\n# heading', expires: '2099-01-01' }],
+}))
+assert(spawnSync('git', ['init', '-q'], { cwd: escapeDir }).status === 0, 'escape fixture initializes a git root')
+const outsideCodeSpans = line => {
+  let rest = ''
+  let index = 0
+  while (index < line.length) {
+    const open = line.slice(index).match(/`+/)
+    if (!open) return rest + line.slice(index)
+    const start = index + open.index
+    const fence = open[0]
+    let close = -1
+    for (let probe = start + fence.length; probe < line.length;) {
+      const next = line.slice(probe).match(/`+/)
+      if (!next) break
+      if (next[0].length === fence.length) {
+        close = probe + next.index
+        break
+      }
+      probe += next.index + next[0].length
+    }
+    if (close < 0) return rest + line.slice(index)
+    rest += line.slice(index, start)
+    index = close + fence.length
+  }
+  return rest
+}
+const escapeMarkdown = run(['alert', escapeDir, '--format', 'markdown', '--scope', 'all'], { env: colorEnv })
+const escapeMarkdownLines = escapeMarkdown.out.split('\n')
+assert(escapeMarkdownLines.filter(line => line.startsWith('#')).join('|') === '# model-eol alert|## Errors|## Warnings', 'markdown alert file names cannot add headings or lines')
+assert(escapeMarkdownLines.filter(line => line.startsWith('- ') && !/^- (Errors|Warnings): /.test(line)).length === 4, 'markdown alert keeps one list line per crafted finding')
+assert(escapeMarkdownLines.every(line => !/[<]|!\[|\]\(/.test(outsideCodeSpans(line))), 'markdown alert keeps paths, matched strings, and waiver text inside code spans')
+assert(escapeMarkdown.out.includes('``') && escapeMarkdown.out.includes('waived/tick`code`.py:1``'), 'markdown alert fences a backtick path with a longer run')
+assert(escapeMarkdown.out.includes('by `<img src=x>`: `see [link](https://example.com)\\n# heading`'), 'markdown alert code-spans waiver owner and reason')
+assert(!escapeMarkdown.out.includes('\x1b'), 'markdown alert shows control characters as escapes')
+for (const command of ['check', 'inventory', 'schedule']) {
+  const human = run([command, escapeDir, '--scope', 'all', ...(command === 'inventory' ? ['--format', 'text'] : [])], { env: colorEnv })
+  const lines = human.out.split('\n')
+  assert(!human.out.includes('\x1b') && !lines.some(line => /^(## injected|!\[p\]|# heading)/.test(line)), `${command} text shows control characters in names and waiver text as escapes`)
+}
+const noteDir = path.join(tempRoot, 'escape-note')
+fs.mkdirSync(noteDir)
+fs.writeFileSync(path.join(noteDir, 'bad\n::warning::forged.py'), Buffer.from([0xff, 0xfe, 0x0a]))
+const noteCheck = run(['check', noteDir], { env: colorEnv })
+assert(noteCheck.code === 2 && noteCheck.err.includes('bad\\n::warning::forged.py') && !noteCheck.err.split('\n').some(line => line.startsWith('::')), 'incomplete-scan notes cannot start a workflow command line')
+const opensCommand = text => text.split('\n').some(line => line.trimStart().startsWith('::') || line.includes('##['))
+const hostileConfigDir = path.join(tempRoot, 'escape-config')
+fs.mkdirSync(hostileConfigDir)
+fs.writeFileSync(path.join(hostileConfigDir, 'a.py'), 'MODEL = "o3-deep-research"\n')
+for (const [label, config] of [
+  ['an unknown lifecycle channel', JSON.stringify({ via: 'x\n::warning::forged ##[error]legacy' })],
+  ['a route model missing from feeds', JSON.stringify({ routes: [{ paths: ['**'], via: 'aws-bedrock', match: 'm', model: 'x\n  ::error::forged' }] })],
+  ['an unknown config key', JSON.stringify({ 'k\n::error::forged': 1 })],
+  ['a JSON.parse excerpt of raw bytes', 'x\n::error::forged'],
+]) {
+  fs.writeFileSync(path.join(hostileConfigDir, '.model-eol.json'), config)
+  const result = run(['check', hostileConfigDir], { env: colorEnv })
+  assert(result.code === 2 && result.err.length > 0 && !opensCommand(result.err), `config errors for ${label} cannot start a workflow command`)
+}
+const hostileFeedsDir = path.join(tempRoot, 'escape-feeds')
+fs.mkdirSync(hostileFeedsDir)
+fs.writeFileSync(path.join(hostileFeedsDir, 'x.json'), JSON.stringify({ spec: 'model-eol/0.1', publisher: 'p\n::warning::forged', generated: '2026-01-01T00:00:00Z', models: [{ id: 'bad\n::error::forged' }] }))
+fs.writeFileSync(path.join(tempRoot, 'escape-empty.json'), '{}')
+const hostileFeeds = run(['check', path.join(hostileConfigDir, 'a.py'), '--config', path.join(tempRoot, 'escape-empty.json'), '--feeds', hostileFeedsDir], { env: colorEnv })
+assert(hostileFeeds.code === 2 && hostileFeeds.err.includes('failed to load') && !opensCommand(hostileFeeds.err), 'feed load errors keep their lines but cannot start a workflow command')
+const escapeApplyDir = path.join(tempRoot, 'escape-apply')
+fs.mkdirSync(escapeApplyDir)
+fs.writeFileSync(path.join(escapeApplyDir, 'x\n::warning title=forged::apply ##[warning]legacy.py'), 'from openai import OpenAI\nclient = OpenAI()\nclient.responses.create(model="o3-deep-research")\n')
+const applyPlanRun = run(['plan', '.', '--days', '90'], { cwd: escapeApplyDir, env: colorEnv })
+fs.writeFileSync(path.join(tempRoot, 'escape-apply-plan.json'), applyPlanRun.out)
+const applyDry = run(['apply', '--plan', path.join(tempRoot, 'escape-apply-plan.json'), '--dry-run'], { cwd: escapeApplyDir, env: colorEnv })
+assert(applyDry.code === 0 && applyDry.out.includes('would change x\\n') && !opensCommand(applyDry.out), 'apply prints plan file paths with control characters escaped')
+const legacyDir = path.join(tempRoot, 'escape-legacy')
+fs.mkdirSync(legacyDir)
+fs.writeFileSync(path.join(legacyDir, 'a ##[warning]forged \u202e.py'), 'MODEL = "o3-deep-research"\n')
+for (const args of [['check'], ['inventory', '--format', 'text'], ['schedule'], ['alert', '--format', 'markdown']]) {
+  const human = run([...args, legacyDir], { env: colorEnv })
+  assert(human.out.includes('a #\\x23[warning]forged \\u202e.py') && !opensCommand(human.out), `${args.join(' ')} neutralizes legacy ##[ commands and bidi overrides in names`)
+}
+const legacyJson = JSON.parse(run(['check', legacyDir, '--json'], { env: colorEnv }).out)
+assert(legacyJson.findings[0]?.file.endsWith('a ##[warning]forged \u202e.py'), 'JSON output keeps names byte-for-byte')
+const tentativeHostile = { file: 'a.py', line: 1, matched: 'm', status: 'scheduled', date_precision: 'tentative', shutdown: '2027-01-01', safe_until: '2027-06-01', publisher: '[x](https://evil.example)\n# h' }
+const tentativeMarkdown = formatAlertMarkdown({ scan_notes: [], errors: [], warnings: [tentativeHostile] }, 30)
+assert(tentativeMarkdown.includes('by `[x](https://evil.example)\\n# h` policy') && formatAlertMarkdown({ scan_notes: [], errors: [], warnings: [{ ...tentativeHostile, publisher: 'openai' }] }, 30).includes('by openai policy'), 'markdown alert code-spans only unusual feed publishers in the policy tail')
+const jsonLogDir = path.join(tempRoot, 'escape-json-log')
+const jsonLogName = 'x ##[set-output name=pwned;]yes.py'
+fs.mkdirSync(jsonLogDir)
+fs.writeFileSync(path.join(jsonLogDir, jsonLogName), 'from openai import OpenAI\nclient = OpenAI()\nclient.responses.create(model="o3-deep-research")\n')
+const savedReports = []
+for (const args of [['check', '--json'], ['plan'], ['inventory', '--format', 'json'], ['inventory', '--format', 'cyclonedx'], ['schedule', '--json'], ['alert', '--json']]) {
+  const printed = run([args[0], '.', ...args.slice(1), '--days', '90'], { cwd: jsonLogDir, env: colorEnv })
+  const document = JSON.parse(printed.out)
+  const unescaped = JSON.parse(printed.out.replaceAll('#\\u0023[', '##['))
+  assert(!printed.out.includes('##[') && JSON.stringify(document).includes(jsonLogName) && isDeepStrictEqual(document, unescaped), `${args.join(' ')} prints JSON with no ##[ that parses to the unescaped document`)
+  const saved = path.join(jsonLogDir, `report-${args.join('-').replaceAll('--', '')}.json`)
+  fs.writeFileSync(saved, printed.out)
+  if (args[1] !== '--format' || args[2] !== 'cyclonedx') savedReports.push(saved)
+}
+const rescan = JSON.parse(run(['check', '.', '--json', '--days', '90'], { cwd: jsonLogDir, env: colorEnv }).out)
+assert(rescan.findings.length > 0 && rescan.findings.every(finding => finding.file === jsonLogName), 'a rescan still skips printed model-eol JSON reports as its own documents')
+const validatedReports = run(['validate', ...savedReports], { cwd: jsonLogDir, env: colorEnv })
+assert(validatedReports.code === 0 && validatedReports.out.split('\n').filter(line => line.includes(': valid ')).length === savedReports.length, 'validate accepts every printed JSON report with an escaped hash')
+const receiptHead = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).stdout.trim()
+const receiptPath = path.join(tempRoot, 'r ##[set-output name=pwned;]yes.json')
+const receiptCreate = spawnSync(process.execPath, [path.join(root, 'scripts/feed-refresh-receipt.mjs'), 'create', '--repo-dir', root, '--out', receiptPath, '--state', 'clean', '--checked-at', '2026-10-19T05:23:00Z', '--refresh-run-url', 'https://github.com/thossullivan/model-eol/actions/runs/1', '--refresh-sha', receiptHead], { encoding: 'utf8' })
+const verifyJson = run(['verify', receiptPath, '--json'], { env: colorEnv })
+assert(receiptCreate.status === 0 && verifyJson.out.includes('"path"') && !verifyJson.out.includes('##[') && JSON.parse(verifyJson.out).receipt.path.endsWith('r ##[set-output name=pwned;]yes.json'), 'verify --json escapes ##[ in the printed receipt path only')
 
 const anthropicAliasConsumerDir = path.join(tempRoot, 'anthropic-alias-consumer')
 const anthropicAliasConsumerFeeds = path.join(tempRoot, 'anthropic-alias-feeds')
@@ -1049,6 +1167,30 @@ try {
 assert(invalidUtf8FeedMessage.includes('invalid-utf8.json') && invalidUtf8FeedMessage.includes('invalid UTF-8'), 'operational feed loading rejects invalid UTF-8 with the feed filename')
 const invalidUtf8FeedRun = run(['check', path.join(root, 'test/fixture'), '--feeds', invalidUtf8Feeds, '--json'])
 assert(invalidUtf8FeedRun.code === 2 && invalidUtf8FeedRun.err.includes('invalid-utf8.json') && invalidUtf8FeedRun.err.includes('invalid UTF-8'), 'check exits 2 instead of loading a replacement-decoded feed')
+const schemaOnlyBase = { spec: 'model-eol/0.1', publisher: 'schema-test', generated: '2026-08-01T00:00:00Z', source: 'https://example.invalid/schema' }
+const schemaOnlyCases = [
+  ['notes', { ...schemaOnlyBase, models: [{ id: 'schema-notes-model', notes: 5 }] }, 'models[0].notes'],
+  ['note', { ...schemaOnlyBase, note: 7, models: [{ id: 'schema-note-model' }] }, 'note'],
+  ['replacement_note', { ...schemaOnlyBase, models: [{ id: 'schema-replacement-note-model', replacement_note: { x: 1 } }] }, 'models[0].replacement_note'],
+  ['generated', { ...schemaOnlyBase, generated: '2026-08-01T24:00:00Z', models: [{ id: 'schema-generated-model' }] }, 'generated'],
+  ['source', { ...schemaOnlyBase, source: ' https://example.invalid/schema', models: [{ id: 'schema-source-model' }] }, 'source'],
+]
+for (const [label, feed, field] of schemaOnlyCases) {
+  const dir = path.join(tempRoot, `schema-only-${label}`)
+  fs.mkdirSync(dir)
+  const file = path.join(dir, 'schema-only.json')
+  fs.writeFileSync(file, JSON.stringify(feed))
+  let message = ''
+  try {
+    loadFeeds(dir)
+  } catch (error) {
+    message = error.message
+  }
+  assert(message.startsWith(`${file} model ${feed.models[0].id}: ${field}: `), `loadFeeds rejects an invalid ${label} and names the file, model, and field`)
+  const schemaOnlyCheck = run(['check', path.join(root, 'test/fixture'), '--feeds', dir, '--json'])
+  assert(schemaOnlyCheck.code === 2 && schemaOnlyCheck.out === '' && schemaOnlyCheck.err.includes('failed to load feeds') && schemaOnlyCheck.err.includes(`${field}: `), `check fails closed with exit 2 on a feed with an invalid ${label}`)
+  assert(run(['validate', file]).code === 2, `validate rejects the same ${label} feed`)
+}
 
 const federationDir = path.join(tempRoot, 'federation')
 const federationFeeds = path.join(federationDir, 'feeds')
@@ -1107,6 +1249,43 @@ fs.writeFileSync(path.join(policyFeeds, 'anthropic.json'), JSON.stringify({
 const policySchedule = run(['schedule', policyDir, '--feeds', policyFeeds])
 assert(policySchedule.code === 0, 'policy-floor schedule exits 0')
 assert(policySchedule.out.includes('guaranteed until 2026-09-30 per anthropic stated policy (>=60d notice, feed generated 2026-08-01)'), 'schedule explains a policy-floor guarantee')
+const offsetPolicyDir = path.join(tempRoot, 'offset-policy-fixture')
+const offsetPolicyFeeds = path.join(offsetPolicyDir, 'feeds')
+fs.mkdirSync(offsetPolicyFeeds, { recursive: true })
+fs.writeFileSync(path.join(offsetPolicyDir, 'app.py'), 'MODEL = "offset-floor-model"\nAZURE_MODEL = "offset-azure-model"\nTENTATIVE_MODEL = "offset-tentative-model"\n')
+const offsetPolicyFeed = {
+  spec: 'model-eol/0.1',
+  publisher: 'offset-publisher',
+  generated: '2026-07-26T01:00:00+05:00',
+  source: 'https://example.invalid/offset',
+  policy: { min_notice_days: 60, source: 'https://example.invalid/offset' },
+  models: [
+    { id: 'offset-floor-model' },
+    { id: 'offset-azure-model', distributions: [{ via: 'azure-ai-foundry', status: 'active' }] },
+    { id: 'offset-tentative-model', shutdown: '2026-09-01', date_precision: 'tentative' },
+  ],
+}
+fs.writeFileSync(path.join(offsetPolicyFeeds, 'offset.json'), JSON.stringify(offsetPolicyFeed))
+const offsetSafeUntil = (args, id) => JSON.parse(run(['inventory', offsetPolicyDir, '--feeds', offsetPolicyFeeds, '--json', ...args]).out)
+  .model_references.find(item => item.id === id)?.safe_until
+assert(offsetSafeUntil([], 'offset-floor-model') === '2026-09-23', 'inventory counts the policy floor from the UTC date of the feed generated time')
+assert(offsetSafeUntil(['--via', 'azure-ai-foundry'], 'offset-azure-model') === null, 'inventory gives no policy-floor safe_until on an undated distributor clock')
+const offsetSchedule = run(['schedule', offsetPolicyDir, '--feeds', offsetPolicyFeeds])
+assert(
+  offsetSchedule.code === 0 && offsetSchedule.out.includes('guaranteed until 2026-09-23 per offset-publisher stated policy (>=60d notice, feed generated 2026-07-25)'),
+  'schedule prints the UTC generated date the policy floor counts from',
+)
+const offsetViaSchedule = run(['schedule', offsetPolicyDir, '--feeds', offsetPolicyFeeds, '--via', 'vertex-ai'])
+assert(
+  offsetSchedule.out.includes('guaranteed until 2026-09-23 by offset-publisher policy') &&
+    offsetViaSchedule.code === 0 && offsetViaSchedule.out.includes('offset-tentative-model') && !offsetViaSchedule.out.includes('guaranteed until'),
+  'schedule --via applies no publisher policy floor to publisher-fallback or no-row models',
+)
+const hugePolicyFeeds = path.join(offsetPolicyDir, 'huge-feeds')
+fs.mkdirSync(hugePolicyFeeds)
+fs.writeFileSync(path.join(hugePolicyFeeds, 'huge.json'), JSON.stringify({ ...offsetPolicyFeed, policy: { ...offsetPolicyFeed.policy, min_notice_days: 100000000 } }))
+const hugePolicyCheck = run(['check', offsetPolicyDir, '--feeds', hugePolicyFeeds, '--json'])
+assert(hugePolicyCheck.code === 0 && !hugePolicyCheck.err.includes('Invalid time value'), `check survives a policy floor past the representable date range (stderr: ${hugePolicyCheck.err.trim()})`)
 
 const changedRepo = path.join(tempRoot, 'changed-repo')
 fs.mkdirSync(changedRepo)
@@ -1140,6 +1319,7 @@ const missingChangedBase = run(['check', changedRepo, '--days', '30', '--changed
 assert(missingChangedBase.code === 2 && missingChangedBase.err.includes('could not resolve base ref'), '--changed fails closed when its revision does not resolve to a commit')
 assert(parseDiffPath('"b/path with spaces.py"') === 'path with spaces.py', 'Git diff path parsing preserves ordinary quoted paths with spaces')
 assert(parseDiffPath('"b/\\303\\251.py"') === 'é.py', 'Git diff path parsing decodes octal UTF-8 bytes')
+assert(parseDiffPath('b/path with spaces.py\t') === 'path with spaces.py' && parseDiffPath('"b/\\303\\251 x.py"\t') === 'é x.py', 'Git diff path parsing drops the tab Git appends to names with spaces')
 let malformedDiffPathFailed = false
 try {
   parseDiffPath('"b/unsupported\\q.py"')
@@ -1202,6 +1382,1073 @@ fs.writeFileSync(path.join(nonGit, 'app.py'), 'MODEL = "o3-deep-research"\n')
 const nonGitChanged = run(['check', nonGit, '--changed', 'HEAD', '--json'])
 assert(nonGitChanged.code === 2, '--changed rejects a non-git target')
 assert(nonGitChanged.err.includes('git repository'), '--changed reports the non-git target clearly')
+
+const checkSchemaDocument = JSON.parse(fs.readFileSync(path.join(root, 'schema/model-eol.check.schema.json'), 'utf8'))
+const checkSchemaRegistry = new JsonSchemaRegistry([
+  checkSchemaDocument,
+  JSON.parse(fs.readFileSync(path.join(root, 'schema/model-eol.inventory.schema.json'), 'utf8')),
+])
+const isoInDays = days => new Date(Date.now() + days * 86400000).toISOString().slice(0, 10)
+const compareFeed = models => JSON.stringify({
+  spec: 'model-eol/0.1',
+  publisher: 'openai',
+  generated: '2026-08-01T00:00:00Z',
+  source: 'https://example.invalid/openai',
+  models,
+}, null, 2)
+const compareFeeds = path.join(tempRoot, 'changed-compare-feeds')
+fs.mkdirSync(compareFeeds)
+fs.writeFileSync(path.join(compareFeeds, 'openai.json'), compareFeed([
+  { id: 'retired-model', shutdown: '2020-01-01' },
+  { id: 'soon-model', shutdown: isoInDays(60) },
+  { id: 'far-model', shutdown: '2099-01-01', distributions: [{ via: 'aws-bedrock', shutdown: '2020-06-01' }] },
+  { id: 'clean-model' },
+]))
+const SYMLINK = Symbol('symlink')
+const symlinkTo = target => ({ [SYMLINK]: target })
+const writeRepoFiles = (dir, files) => {
+  for (const [relative, content] of Object.entries(files)) {
+    const file = path.join(dir, relative)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) fs.rmSync(file)
+    if (content?.[SYMLINK]) fs.symlinkSync(content[SYMLINK], file)
+    else fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content))
+  }
+}
+let compareRepoCount = 0
+const compareRepo = (label, files, gitConfig = {}) => {
+  const dir = path.join(tempRoot, `changed-compare-${++compareRepoCount}`)
+  fs.mkdirSync(dir)
+  const repoGit = args => spawnSync('git', args, { cwd: dir, encoding: 'utf8' })
+  repoGit(['init', '-q'])
+  for (const [key, value] of Object.entries({ 'user.email': 'model-eol-test@example.invalid', 'user.name': 'model-eol test', ...gitConfig })) {
+    repoGit(['config', key, value])
+  }
+  writeRepoFiles(dir, files)
+  assert(repoGit(['add', '-A']).status === 0 && repoGit(['commit', '-qm', 'base']).status === 0, `${label}: base commit created`)
+  const commitAll = message => repoGit(['add', '-A']).status === 0 && repoGit(['commit', '-qm', message]).status === 0
+  return { dir, git: repoGit, write: next => writeRepoFiles(dir, next), commitAll }
+}
+const runCompare = (label, dir, extra = [], { json = true, target = dir, feeds = compareFeeds, env = process.env } = {}) => {
+  const result = run(['check', target, '--changed', 'HEAD', '--feeds', feeds, ...(json ? ['--json'] : []), ...extra], { env })
+  if (!json) return result
+  let document = null
+  try {
+    document = JSON.parse(result.out)
+  } catch {
+  }
+  assert(document !== null, `${label}: emits JSON (stderr: ${result.err.trim()})`)
+  const errors = document ? validateJsonSchema(document, checkSchemaDocument, { registry: checkSchemaRegistry }) : []
+  assert(document !== null && errors.length === 0, `${label}: output validates against the check schema ${JSON.stringify(errors)}`)
+  return { ...result, findings: document?.findings ?? [] }
+}
+const sameJson = (left, right) => JSON.stringify(left) === JSON.stringify(right)
+
+{
+  const repo = compareRepo('days override', {
+    '.model-eol.json': { scope: 'all', days: 30 },
+    'src/app.py': 'MODEL = "soon-model"\n',
+  })
+  repo.write({ '.model-eol.json': { scope: 'all', days: 30, overrides: [{ paths: ['src/**'], days: 90 }] } })
+  const result = runCompare('days override', repo.dir)
+  const finding = result.findings[0]
+  assert(result.code === 1 && result.findings.length === 1 && finding.id === 'soon-model' && finding.status === 'retiring', '--changed reports an unchanged reference that a lowered path days threshold makes retiring')
+  assert(sameJson(finding?.changed, { reason: 'newly-actionable', inputs: ['config'], base: { status: 'scheduled', via: 'publisher', usage: 'model-reference', threshold_days: 30, effective_scope: 'all' } }), '--changed explains the config input and the scheduled base status')
+  const human = runCompare('days override', repo.dir, [], { json: false })
+  assert(human.code === 1 && human.out.includes('[newly actionable: config changed; was scheduled at base]'), '--changed human output tags a newly actionable finding with its input and base status')
+}
+
+{
+  const repo = compareRepo('via change', {
+    '.model-eol.json': { scope: 'all' },
+    'app.py': 'MODEL = "far-model"\n',
+  })
+  repo.write({ '.model-eol.json': { scope: 'all', via: 'aws-bedrock' } })
+  const result = runCompare('via change', repo.dir)
+  const finding = result.findings[0]
+  assert(result.code === 1 && result.findings.length === 1 && finding.status === 'retired' && finding.via === 'aws-bedrock', '--changed reports an unchanged reference that a stricter configured distributor clock retires')
+  assert(finding?.changed?.reason === 'newly-actionable' && finding.changed.base?.status === 'scheduled' && finding.changed.base?.via === 'publisher', '--changed records the publisher clock the reference had at base')
+}
+
+{
+  const repo = compareRepo('ignore path removed', {
+    '.model-eol.json': { scope: 'all', ignore: { paths: ['legacy/**'] } },
+    'legacy/old.py': 'MODEL = "retired-model"\n',
+  })
+  repo.write({ '.model-eol.json': { scope: 'all' } })
+  const result = runCompare('ignore path removed', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && sameJson(result.findings[0].changed, { reason: 'newly-actionable', inputs: ['config'], base: null }), '--changed reports a reference whose ignore path the change removes')
+}
+
+{
+  const repo = compareRepo('ignored model removed', {
+    '.model-eol.json': { scope: 'all', ignore: { models: ['retired-model'] } },
+    'app.py': 'MODEL = "retired-model"\n',
+  })
+  repo.write({ '.model-eol.json': { scope: 'all' } })
+  const result = runCompare('ignored model removed', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && sameJson(result.findings[0].changed, { reason: 'newly-actionable', inputs: ['config'], base: null }), '--changed reports a reference whose ignored model the change removes')
+}
+
+{
+  const repo = compareRepo('config deleted', {
+    '.model-eol.json': { scope: 'all', ignore: { models: ['retired-model'] } },
+    'app.py': 'MODEL = "retired-model"\n',
+  })
+  assert(repo.git(['rm', '-q', '.model-eol.json']).status === 0, 'config deletion test removes the config')
+  const result = runCompare('config deleted', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && sameJson(result.findings[0].changed, { reason: 'newly-actionable', inputs: ['config'], base: null }), '--changed judges the base with the config a change deletes')
+}
+
+{
+  const repo = compareRepo('route added', {
+    '.model-eol.json': { scope: 'all' },
+    'app.py': 'DEPLOYMENT = "prod-alias"\n',
+  })
+  repo.write({ '.model-eol.json': { scope: 'all', routes: [{ paths: ['*.py'], via: 'aws-bedrock', match: 'prod-alias', model: 'retired-model' }] } })
+  const result = runCompare('route added', repo.dir)
+  const finding = result.findings[0]
+  assert(result.code === 1 && result.findings.length === 1 && finding.id === 'retired-model' && finding.matched === 'prod-alias', '--changed reports an unchanged alias that a new route resolves to a retired model')
+  assert(sameJson(finding?.changed, { reason: 'newly-actionable', inputs: ['config'], base: null }), '--changed records that the routed alias had no base finding')
+}
+
+{
+  const repo = compareRepo('nearby signal', {
+    'svc.py': 'client = BedrockRuntime()\nMODEL = "retired-model"\n',
+  })
+  const before = runCompare('nearby signal unchanged', repo.dir, ['--scope', 'direct'])
+  assert(before.code === 0 && before.findings.length === 0, '--changed with no edits reports nothing')
+  repo.write({ 'svc.py': 'from openai import OpenAI\nMODEL = "retired-model"\n' })
+  const result = runCompare('nearby signal', repo.dir, ['--scope', 'direct'])
+  const finding = result.findings.find(item => item.id === 'retired-model')
+  assert(result.code === 1 && finding?.line === 2 && finding.usage === 'direct-api', '--changed reports an unchanged reference that a nearby SDK edit brings into direct scope')
+  assert(sameJson(finding?.changed, { reason: 'newly-actionable', inputs: ['file'], base: { status: 'retired', via: 'publisher', usage: 'cloud-provider', threshold_days: 90, effective_scope: 'direct' } }), '--changed records that the base reference was a cloud reference outside direct scope')
+  const human = runCompare('nearby signal', repo.dir, ['--scope', 'direct'], { json: false })
+  assert(human.out.includes('[newly actionable: nearby lines changed; was retired but out of direct scope (cloud-provider) at base]'), '--changed human output explains an out-of-scope base finding')
+}
+
+{
+  const repo = compareRepo('rename into override', {
+    '.model-eol.json': { scope: 'all', days: 30, overrides: [{ paths: ['strict/**'], days: 90 }] },
+    'lax/app.py': 'MODEL = "soon-model"\n',
+  }, { 'diff.renames': 'false' })
+  fs.mkdirSync(path.join(repo.dir, 'strict'))
+  assert(repo.git(['mv', 'lax/app.py', 'strict/app.py']).status === 0, 'rename test moves the file')
+  const result = runCompare('rename into override', repo.dir)
+  const finding = result.findings[0]
+  assert(result.code === 1 && result.findings.length === 1 && finding.file.endsWith(path.join('strict', 'app.py')) && finding.status === 'retiring', '--changed reports a pure rename into a stricter path override despite diff.renames=false')
+  assert(sameJson(finding?.changed, { reason: 'newly-actionable', inputs: ['rename'], base: { status: 'scheduled', via: 'publisher', usage: 'model-reference', threshold_days: 30, effective_scope: 'all' } }), '--changed maps the renamed file to its base path for the comparison')
+}
+
+{
+  const repo = compareRepo('rename keeps debt', {
+    'old dir/é legacy.py': 'MODEL = "retired-model"\nOTHER = 1\n',
+  }, { 'diff.renames': 'false' })
+  fs.mkdirSync(path.join(repo.dir, 'new dir'))
+  assert(repo.git(['mv', 'old dir/é legacy.py', 'new dir/é legacy.py']).status === 0, 'rename debt test moves the quoted-path file')
+  const pure = runCompare('pure rename keeps debt', repo.dir)
+  assert(pure.code === 0 && pure.findings.length === 0, '--changed does not report pre-existing debt in a purely renamed file with a Git-quoted path')
+  repo.write({ 'new dir/é legacy.py': '# moved\nMODEL = "retired-model"\nOTHER = 1\n' })
+  const edited = runCompare('edited rename keeps debt', repo.dir)
+  assert(edited.code === 0 && edited.findings.length === 0, '--changed maps shifted lines through a renamed and edited file')
+}
+
+{
+  const repo = compareRepo('in-repo feeds', {
+    'feeds/openai.json': compareFeed([{ id: 'drift-model' }]),
+    'app.py': 'MODEL = "drift-model"\n',
+  })
+  repo.write({ 'feeds/openai.json': compareFeed([{ id: 'drift-model', shutdown: '2020-01-01' }]) })
+  const result = run(['check', repo.dir, '--changed', 'HEAD', '--feeds', path.join(repo.dir, 'feeds'), '--json'])
+  const document = JSON.parse(result.out || '{}')
+  assert(validateJsonSchema(document, checkSchemaDocument, { registry: checkSchemaRegistry }).length === 0, 'in-repo feeds output validates against the check schema')
+  const finding = document.findings?.find(item => item.id === 'drift-model')
+  assert(result.code === 1 && document.findings?.length === 1 && finding?.status === 'retired', '--changed reports an unchanged reference that an in-repo feed change retires')
+  assert(sameJson(finding?.changed, { reason: 'newly-actionable', inputs: ['feeds'], base: { status: 'ok', via: null, usage: 'model-reference', threshold_days: 90, effective_scope: 'all' } }), '--changed judges the base with the base feeds')
+}
+
+{
+  const repo = compareRepo('untracked file', { 'app.py': 'MODEL = "clean-model"\n' })
+  repo.write({ 'new.py': 'MODEL = "retired-model"\nOTHER = "clean-model"\n' })
+  const result = runCompare('untracked file', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && result.findings[0].id === 'retired-model', '--changed reports a bad reference in an untracked file and not its clean references')
+  assert(sameJson(result.findings[0]?.changed, { reason: 'newly-actionable', inputs: ['untracked'], base: null }), '--changed marks untracked files as having no base')
+}
+
+{
+  const repo = compareRepo('invalid base config', {
+    '.model-eol.json': '{ invalid',
+    'app.py': 'MODEL = "retired-model"\n',
+  })
+  repo.write({ '.model-eol.json': { scope: 'all' } })
+  const result = runCompare('invalid base config', repo.dir)
+  const changed = result.findings[0]?.changed
+  assert(result.code === 1 && result.findings.length === 1 && changed?.reason === 'base-unavailable', '--changed includes bad findings as base-unavailable when the base config cannot load')
+  assert(changed?.message.includes('failed to load base config') && changed.message.includes('HEAD:.model-eol.json') && !changed.message.includes(os.tmpdir()), '--changed names the base config load error without leaking its temporary path')
+  const cleanRepo = compareRepo('invalid base config clean', {
+    '.model-eol.json': '{ invalid',
+    'app.py': 'MODEL = "clean-model"\n',
+  })
+  cleanRepo.write({ '.model-eol.json': { scope: 'all' } })
+  const clean = runCompare('invalid base config clean', cleanRepo.dir)
+  assert(clean.code === 0 && clean.findings.length === 0, '--changed passes a config fix that adds nothing bad')
+}
+
+{
+  const repo = compareRepo('shifted debt', { 'app.py': 'MODEL = "retired-model"\n' })
+  repo.write({ 'app.py': '# one\n# two\n# three\nMODEL = "retired-model"\n' })
+  const result = runCompare('shifted debt', repo.dir)
+  assert(result.code === 0 && result.findings.length === 0, '--changed does not report pre-existing debt whose line number shifts')
+}
+
+{
+  const repo = compareRepo('config edit without new debt', {
+    '.model-eol.json': { scope: 'all', days: 30 },
+    'app.py': 'MODEL = "retired-model"\n',
+  })
+  repo.write({ '.model-eol.json': { scope: 'all', days: 45 } })
+  const result = runCompare('config edit without new debt', repo.dir)
+  assert(result.code === 0 && result.findings.length === 0, '--changed does not report pre-existing debt when a config edit changes nothing for it')
+}
+
+{
+  const repo = compareRepo('unaffected debt', {
+    'edited.py': 'MODEL = "retired-model"\n',
+    'untouched.py': 'LEGACY = "retired-model"\n',
+  })
+  const blob = repo.git(['rev-parse', 'HEAD:untouched.py']).stdout.trim()
+  fs.rmSync(path.join(repo.dir, '.git', 'objects', blob.slice(0, 2), blob.slice(2)))
+  assert(repo.git(['cat-file', '-p', blob]).status !== 0, 'unaffected-file test makes the untouched base blob unreadable')
+  repo.write({ 'edited.py': 'MODEL = "retired-model"\nNEXT = "clean-model"\n' })
+  const result = runCompare('unaffected debt', repo.dir)
+  assert(result.code === 0 && result.findings.length === 1 && result.findings[0].id === 'clean-model', '--changed skips an unaffected file without materializing its base blob')
+}
+
+{
+  const repo = compareRepo('duplicate debt', { 'app.py': 'PAIR = ["retired-model", "retired-model"]\n' })
+  repo.write({ 'app.py': 'PAIR = ["retired-model", "retired-model"]\nOTHER = 1\n' })
+  const result = runCompare('duplicate debt', repo.dir)
+  assert(result.code === 0 && result.findings.length === 0, '--changed matches repeated references on one unchanged line by occurrence')
+}
+
+const scheduledBase = { status: 'scheduled', via: 'publisher', usage: 'model-reference', threshold_days: 30, effective_scope: 'all' }
+{
+  const repo = compareRepo('config symlink', {
+    'configs/policy.json': { scope: 'all', days: 30 },
+    '.model-eol.json': symlinkTo('configs/policy.json'),
+    'app.py': 'MODEL = "soon-model"\n',
+  })
+  repo.write({ 'configs/policy.json': { scope: 'all', days: 90 } })
+  const result = runCompare('config symlink', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && result.findings[0].status === 'retiring', '--changed sees an edit to the file a symlinked .model-eol.json points to')
+  assert(sameJson(result.findings[0]?.changed, { reason: 'newly-actionable', inputs: ['config'], base: scheduledBase }), '--changed judges the base with the symlinked config resolved inside the base tree')
+}
+
+{
+  const repo = compareRepo('unchanged config symlink', {
+    'configs/policy.json': { scope: 'direct' },
+    '.model-eol.json': symlinkTo('configs/policy.json'),
+    'svc.py': 'client = BedrockRuntime()\nMODEL = "retired-model"\n',
+  })
+  repo.write({ 'svc.py': 'from openai import OpenAI\nMODEL = "retired-model"\n' })
+  const result = runCompare('unchanged config symlink', repo.dir)
+  const finding = result.findings.find(item => item.id === 'retired-model')
+  assert(result.code === 1 && sameJson(finding?.changed?.inputs, ['file']), '--changed does not count an unchanged symlinked config as a changed input')
+}
+
+{
+  const repo = compareRepo('explicit config symlink', {
+    'configs/policy.json': { scope: 'all', days: 30 },
+    'configs/link.json': symlinkTo('policy.json'),
+    'app.py': 'MODEL = "soon-model"\n',
+  })
+  repo.write({ 'configs/policy.json': { scope: 'all', days: 90 } })
+  const result = runCompare('explicit config symlink', repo.dir, ['--config', path.join(repo.dir, 'configs/link.json')])
+  assert(result.code === 1 && result.findings.length === 1 && sameJson(result.findings[0].changed, { reason: 'newly-actionable', inputs: ['config'], base: scheduledBase }), '--changed sees an edit behind a symlinked --config file')
+}
+
+{
+  const repo = compareRepo('base config symlink to directory', {
+    'configs/notes.txt': 'notes\n',
+    '.model-eol.json': symlinkTo('configs'),
+    'app.py': 'MODEL = "retired-model"\n',
+  })
+  repo.write({ '.model-eol.json': { scope: 'all' } })
+  const result = runCompare('base config symlink to directory', repo.dir)
+  const changed = result.findings[0]?.changed
+  assert(result.code === 1 && result.findings.length === 1 && changed?.reason === 'base-unavailable' && changed.message.includes('base config .model-eol.json is a directory'), '--changed treats a base config link that does not resolve to a regular file as base-unavailable')
+}
+
+{
+  const repo = compareRepo('feeds symlink', {
+    'shared/openai.json': compareFeed([{ id: 'drift-model' }]),
+    'feeds/openai.json': symlinkTo('../shared/openai.json'),
+    'src/app.py': 'MODEL = "drift-model"\n',
+  })
+  repo.write({ 'shared/openai.json': compareFeed([{ id: 'drift-model', shutdown: '2020-01-01' }]) })
+  const result = runCompare('feeds symlink', repo.dir, [], { target: path.join(repo.dir, 'src'), feeds: path.join(repo.dir, 'feeds') })
+  assert(result.code === 1 && result.findings.length === 1 && sameJson(result.findings[0].changed, { reason: 'newly-actionable', inputs: ['feeds'], base: { status: 'ok', via: null, usage: 'model-reference', threshold_days: 90, effective_scope: 'all' } }), '--changed sees an edit behind a symlinked feed file and resolves it at base')
+}
+
+{
+  const repo = compareRepo('feeds at the git root', {
+    'openai.json': compareFeed([{ id: 'drift-model' }]),
+    'src/app.py': 'MODEL = "drift-model"\n',
+  })
+  repo.write({ 'openai.json': compareFeed([{ id: 'drift-model', shutdown: '2020-01-01' }]) })
+  const result = runCompare('feeds at the git root', repo.dir, [], { target: path.join(repo.dir, 'src'), feeds: repo.dir })
+  assert(result.code === 1 && result.findings.length === 1 && sameJson(result.findings[0].changed?.inputs, ['feeds']) && result.findings[0].changed.base?.status === 'ok', '--changed sees a feeds change when --feeds is the git root')
+}
+
+{
+  const before = 'A = 1\nB = 2\nMODEL = "retired-model"\nC = 3\nD = 4\n'
+  const after = 'A = 10\nB = 2\nMODEL = "retired-model"\nC = 3\nD = 40\n'
+  const merged = compareRepo('inter-hunk context', { 'app.py': before }, { 'diff.interHunkContext': '10' })
+  merged.write({ 'app.py': after })
+  const mergedResult = runCompare('inter-hunk context', merged.dir)
+  assert(mergedResult.code === 0 && mergedResult.findings.length === 0, '--changed ignores diff.interHunkContext when mapping unchanged lines between hunks')
+  const context = compareRepo('GIT_DIFF_OPTS context', { 'app.py': before })
+  context.write({ 'app.py': after })
+  const contextResult = runCompare('GIT_DIFF_OPTS context', context.dir, [], { env: { ...process.env, GIT_DIFF_OPTS: '--unified=3' } })
+  assert(contextResult.code === 0 && contextResult.findings.length === 0, '--changed ignores a GIT_DIFF_OPTS context override when mapping unchanged lines')
+}
+
+{
+  const repo = compareRepo('temporary directory inside the repository', {
+    '.model-eol.json': { scope: 'all', days: 30 },
+    'app.py': 'MODEL = "soon-model"\n',
+  })
+  repo.write({ '.model-eol.json': { scope: 'all', days: 90 } })
+  const insideTemp = path.join(repo.dir, 'scratch-temp')
+  fs.mkdirSync(insideTemp)
+  const result = run(['check', repo.dir, '--changed', 'HEAD', '--feeds', compareFeeds, '--json'], { env: { ...process.env, TMPDIR: insideTemp } })
+  assert(result.code === 2 && result.err.includes('--changed failed') && result.err.includes('TMPDIR') && fs.readdirSync(insideTemp).length === 0, '--changed refuses to materialize the base inside the repository and names TMPDIR')
+}
+
+{
+  const repo = compareRepo('pathspec magic target', {
+    ':foo/app.py': 'MODEL = "clean-model"\n',
+    'foo/app.py': 'MODEL = "clean-model"\n',
+  })
+  repo.write({ ':foo/app.py': 'MODEL = "clean-model"\nNEW = "retired-model"\n', ':foo/new.py': 'MODEL = "retired-model"\n' })
+  const result = runCompare('pathspec magic target', repo.dir, [], { target: path.join(repo.dir, ':foo') })
+  const reasons = result.findings.filter(finding => finding.id === 'retired-model').map(finding => `${path.basename(finding.file)}:${finding.changed?.reason}`).sort()
+  assert(result.code === 1 && sameJson(reasons, ['app.py:added-line', 'new.py:newly-actionable']), '--changed treats a target named like pathspec magic as a literal path')
+}
+
+{
+  const repo = compareRepo('config untracked and ignored', {
+    '.model-eol.json': { scope: 'all', ignore: { models: ['retired-model'] } },
+    'app.py': 'MODEL = "retired-model"\n',
+  })
+  assert(repo.git(['rm', '-q', '--cached', '.model-eol.json']).status === 0, 'ignored-config test untracks the config')
+  fs.rmSync(path.join(repo.dir, '.model-eol.json'))
+  repo.write({ '.gitignore': '.model-eol.json\n' })
+  const result = runCompare('config untracked and ignored', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && sameJson(result.findings[0].changed, { reason: 'newly-actionable', inputs: ['config'], base: null }), '--changed compares a config that was tracked at base even when the change gitignores it')
+}
+
+{
+  const repo = compareRepo('feeds through a retargeted directory symlink', {
+    'old/feeds/openai.json': compareFeed([{ id: 'drift-model' }]),
+    'new/feeds/openai.json': compareFeed([{ id: 'drift-model', shutdown: '2020-01-01' }]),
+    vendor: symlinkTo('old'),
+    'src/app.py': 'MODEL = "drift-model"\n',
+  })
+  repo.write({ vendor: symlinkTo('new') })
+  const result = runCompare('feeds through a retargeted directory symlink', repo.dir, [], { target: path.join(repo.dir, 'src'), feeds: path.join(repo.dir, 'vendor', 'feeds') })
+  assert(result.code === 1 && result.findings.length === 1 && sameJson(result.findings[0].changed?.inputs, ['feeds']) && result.findings[0].changed.base?.status === 'ok', '--changed follows the base copy of a directory symlink on the --feeds path')
+  const added = compareRepo('feeds through a directory symlink this change adds', {
+    'new/feeds/openai.json': compareFeed([{ id: 'drift-model', shutdown: '2020-01-01' }]),
+    'src/app.py': 'MODEL = "drift-model"\n',
+  })
+  added.write({ vendor: symlinkTo('new') })
+  const addedResult = runCompare('feeds through a directory symlink this change adds', added.dir, [], { target: path.join(added.dir, 'src'), feeds: path.join(added.dir, 'vendor', 'feeds') })
+  assert(addedResult.code === 1 && addedResult.findings[0]?.changed?.reason === 'base-unavailable', '--changed fails closed, without a git error, for feeds behind a directory symlink the change adds')
+}
+
+{
+  const repo = compareRepo('config through a retargeted directory symlink', {
+    'a/cfg.json': { scope: 'all', days: 30 },
+    'b/cfg.json': { scope: 'all', days: 90 },
+    conf: symlinkTo('a'),
+    'src/app.py': 'MODEL = "soon-model"\n',
+  })
+  repo.write({ conf: symlinkTo('b') })
+  const result = runCompare('config through a retargeted directory symlink', repo.dir, ['--config', path.join(repo.dir, 'conf', 'cfg.json')], { target: path.join(repo.dir, 'src') })
+  assert(result.code === 1 && result.findings.length === 1 && sameJson(result.findings[0].changed, { reason: 'newly-actionable', inputs: ['config'], base: scheduledBase }), '--changed follows the base copy of a directory symlink on the --config path')
+}
+
+for (const [variant, linkFor] of [
+  ['re-entering relative', dir => `../${path.basename(dir)}/real.json`],
+  ['absolute aliased', dir => {
+    const alias = path.join(tempRoot, `alias-of-${path.basename(dir)}`)
+    fs.symlinkSync(dir, alias)
+    return path.join(alias, 'real.json')
+  }],
+]) {
+  const repo = compareRepo(`config link ${variant}`, {
+    'real.json': { scope: 'all', days: 30 },
+    'app.py': 'MODEL = "soon-model"\n',
+  })
+  repo.write({ '.model-eol.json': symlinkTo(linkFor(repo.dir)) })
+  assert(repo.commitAll('link'), `config link ${variant}: link committed`)
+  repo.write({ 'real.json': { scope: 'all', days: 90 } })
+  const result = runCompare(`config link ${variant}`, repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && sameJson(result.findings[0].changed, { reason: 'newly-actionable', inputs: ['config'], base: scheduledBase }), `--changed maps the ${variant} base config link back into the repository`)
+}
+
+{
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
+  const shim = path.join(tempRoot, 'git-2.25-shim')
+  fs.mkdirSync(shim)
+  fs.writeFileSync(path.join(shim, 'git'), `#!/bin/sh\nfor argument in "$@"; do\n  case "$argument" in\n    --no-relative) echo "error: unknown option \\\`no-relative'" >&2; exit 129 ;;\n  esac\ndone\nexec ${JSON.stringify(realGit)} "$@"\n`, { mode: 0o755 })
+  const repo = compareRepo('git 2.25 options', { 'app.py': 'MODEL = "clean-model"\n' })
+  repo.write({ 'app.py': 'MODEL = "clean-model"\nNEW = "retired-model"\n' })
+  const result = runCompare('git 2.25 options', repo.dir, [], { env: { ...process.env, PATH: `${shim}${path.delimiter}${process.env.PATH}` } })
+  assert(result.code === 1 && result.findings.length === 1 && result.findings[0].changed?.reason === 'added-line', '--changed passes only diff options that git 2.25 accepts')
+}
+
+{
+  const sub = compareRepo('submodule source', {
+    'feeds/openai.json': compareFeed([{ id: 'drift-model' }, { id: 'retired-model', shutdown: '2020-01-01' }]),
+    'cfg.json': { scope: 'all' },
+  })
+  const repo = compareRepo('inputs in a submodule', { 'src/app.py': 'MODEL = "retired-model"\nOLD = "drift-model"\n' })
+  assert(repo.git(['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub.dir, 'vendor']).status === 0 && repo.commitAll('submodule'), 'submodule test adds the submodule')
+  repo.write({ 'src/app.py': 'MODEL = "retired-model"\nOLD = "drift-model"\nNEW = "retired-model"\n' })
+  const options = { target: path.join(repo.dir, 'src'), feeds: path.join(repo.dir, 'vendor', 'feeds') }
+  const lines = result => result.findings.map(finding => `${finding.line}:${finding.changed?.reason}`).join(',')
+  const unchanged = runCompare('feeds in an unchanged submodule', repo.dir, [], options)
+  assert(unchanged.code === 1 && lines(unchanged) === '3:added-line', '--changed reads feeds in an unchanged submodule and keeps old debt out')
+  const config = runCompare('config in an unchanged submodule', repo.dir, ['--config', path.join(repo.dir, 'vendor', 'cfg.json')], options)
+  assert(config.code === 1 && lines(config) === '3:added-line', '--changed reads a config in an unchanged submodule')
+  fs.writeFileSync(path.join(repo.dir, 'vendor', 'feeds', 'openai.json'), compareFeed([{ id: 'drift-model', shutdown: '2020-01-01' }, { id: 'retired-model', shutdown: '2020-01-01' }]))
+  assert(spawnSync('git', ['-c', 'user.email=model-eol-test@example.invalid', '-c', 'user.name=model-eol test', 'commit', '-qam', 'retire'], { cwd: path.join(repo.dir, 'vendor') }).status === 0, 'submodule test advances the submodule')
+  const advanced = runCompare('feeds in an advanced submodule', repo.dir, [], options)
+  const drift = advanced.findings.find(finding => finding.line === 2)
+  const added = compareRepo('inputs in a submodule this change adds', { 'src/app.py': 'MODEL = "retired-model"\n' })
+  assert(added.git(['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub.dir, 'vendor']).status === 0, 'submodule test stages a new submodule')
+  const addedResult = runCompare('feeds in a submodule this change adds', added.dir, [], { target: path.join(added.dir, 'src'), feeds: path.join(added.dir, 'vendor', 'feeds') })
+  assert(addedResult.code === 1 && addedResult.findings[0]?.changed?.reason === 'base-unavailable' && addedResult.findings[0].changed.message.includes('missing at base'), '--changed fails closed, without a git error, for feeds in a submodule the change adds')
+  assert(advanced.code === 1 && lines(advanced) === '2:newly-actionable,3:added-line' && sameJson(drift?.changed?.inputs, ['feeds', 'file']) && drift.changed.base?.status === 'ok', '--changed reads base feeds from the submodule object store at the base gitlink commit')
+}
+
+{
+  const sub = compareRepo('fake git dir source', { 'cfg.json': { scope: 'all', days: 30 } })
+  const repo = compareRepo('fake git dir', { 'src/app.py': 'MODEL = "soon-model"\n' })
+  assert(repo.git(['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub.dir, 'sub']).status === 0 && repo.commitAll('submodule'), 'fake git dir test adds the submodule')
+  const marker = path.join(tempRoot, 'fake-git-dir-command-ran')
+  assert(repo.git(['rm', '-q', '--cached', 'sub']).status === 0, 'fake git dir test removes the gitlink')
+  fs.rmSync(path.join(repo.dir, 'sub'), { recursive: true, force: true })
+  writeRepoFiles(repo.dir, {
+    'sub/HEAD': 'ref: refs/heads/main\n',
+    'sub/objects/info/keep': '',
+    'sub/objects/pack/keep': '',
+    'sub/refs/heads/keep': '',
+    'sub/cfg.json': { scope: 'all', days: 90 },
+    'sub/config': `[core]\n\tbare = false\n\tworktree = .\n\trepositoryformatversion = 1\n[extensions]\n\tpartialClone = origin\n[remote "origin"]\n\turl = ${sub.dir}\n\tpromisor = true\n\tuploadpack = touch ${JSON.stringify(marker)}; false\n`,
+  })
+  assert(repo.commitAll('replace the gitlink with a git dir layout'), 'fake git dir test commits the PR')
+  const clone = path.join(tempRoot, 'fake-git-dir-clone')
+  assert(spawnSync('git', ['clone', '-q', repo.dir, clone]).status === 0, 'fake git dir test clones the PR')
+  const result = run(['check', path.join(clone, 'src'), '--changed', 'HEAD~1', '--feeds', compareFeeds, '--config', path.join(clone, 'sub', 'cfg.json'), '--json'])
+  assert(!fs.existsSync(marker), '--changed never runs git with repository config a PR committed in place of a submodule')
+  assert(result.code === 1 && JSON.parse(result.out).findings[0]?.changed?.reason === 'base-unavailable', '--changed treats a committed git dir layout at a base gitlink as an unavailable base')
+}
+
+{
+  const repo = compareRepo('dot-dot after a symlink in --feeds', {
+    'feeds/openai.json': compareFeed([{ id: 'soon-model', shutdown: '2020-02-02' }]),
+    'vendor/feeds/openai.json': compareFeed([{ id: 'soon-model', shutdown: '2099-02-02' }]),
+    'vendor/x/keep': '',
+    link: symlinkTo('vendor/x'),
+    'src/a.py': 'M = "soon-model"\n',
+  })
+  repo.write({ 'vendor/feeds/openai.json': compareFeed([{ id: 'soon-model', shutdown: '2020-03-03' }]) })
+  const result = runCompare('dot-dot after a symlink in --feeds', repo.dir, [], { target: path.join(repo.dir, 'src'), feeds: `${repo.dir}/link/../feeds` })
+  assert(result.code === 1 && sameJson(result.findings[0]?.changed?.inputs, ['feeds']), '--changed compares the feeds the OS opens when --feeds has .. after a symlink')
+}
+
+{
+  const repo = compareRepo('dot-dot after a symlink in a base config link', {
+    'cfg.json': { days: 365 },
+    'vendor/cfg.json': { days: 30 },
+    'vendor/x/keep': '',
+    link: symlinkTo('vendor/x'),
+    '.model-eol.json': symlinkTo('link/../cfg.json'),
+    'src/a.py': 'M = "soon-model"\n',
+  })
+  repo.write({ 'vendor/cfg.json': { days: 365 } })
+  const result = runCompare('dot-dot after a symlink in a base config link', repo.dir, [], { target: path.join(repo.dir, 'src') })
+  assert(result.code === 1 && result.findings[0]?.changed?.base?.threshold_days === 30, '--changed resolves .. after a symlink in a base link target the way the OS does')
+}
+
+{
+  const repo = compareRepo('wrong-case --feeds', {
+    'feeds/openai.json': compareFeed([{ id: 'retired-model', shutdown: '2020-01-01' }]),
+    'a.py': 'OLD = "retired-model"\nX = 1\n',
+    'b.py': 'OLD = "retired-model"\n',
+  })
+  if (fs.existsSync(path.join(repo.dir, 'FEEDS'))) {
+    repo.write({ 'a.py': 'OLD = "retired-model"\nX = 2\n' })
+    const result = runCompare('wrong-case --feeds', repo.dir, [], { feeds: path.join(repo.dir, 'FEEDS') })
+    assert(result.code === 0 && result.findings.length === 0, '--changed maps a wrong-case --feeds path to the tracked directory on a case-insensitive file system')
+  }
+}
+
+{
+  const outside = path.join(tempRoot, 'outside-feeds-with-fifo')
+  fs.mkdirSync(outside)
+  fs.writeFileSync(path.join(outside, 'openai.json'), compareFeed([{ id: 'retired-model', shutdown: '2020-01-01' }]))
+  assert(spawnSync('mkfifo', [path.join(outside, 'z.json')]).status === 0, 'fifo test creates a FIFO feed entry')
+  const repo = compareRepo('outside feeds directory with a FIFO', {
+    feeds: symlinkTo(outside),
+    'src/app.py': 'MODEL = "retired-model"\n',
+  })
+  fs.rmSync(path.join(repo.dir, 'feeds'))
+  repo.write({ 'feeds/openai.json': compareFeed([{ id: 'retired-model', shutdown: '2020-01-01' }, { id: 'clean-model' }]), 'src/app.py': 'MODEL = "retired-model"\nNEW = "clean-model"\n' })
+  const result = run(['check', path.join(repo.dir, 'src'), '--changed', 'HEAD', '--feeds', path.join(repo.dir, 'feeds'), '--json'], { timeout: 30000 })
+  const changed = result.code === 1 ? JSON.parse(result.out).findings.find(finding => finding.line === 1)?.changed : null
+  assert(changed?.reason === 'base-unavailable' && changed.message.includes('not a regular file'), '--changed does not read a FIFO in an outside base feeds directory')
+}
+
+{
+  const azureTemp = path.join(tempRoot, 'azure-tmp')
+  fs.mkdirSync(azureTemp)
+  const repo = compareRepo('path keywords in the temporary directory', { 'app.py': 'MODEL = "retired-model"\n' })
+  repo.write({ 'app.py': 'MODEL = "retired-model"\nNEXT = "clean-model"\n' })
+  const result = runCompare('path keywords in the temporary directory', repo.dir, ['--scope', 'direct'], { env: { ...process.env, TMPDIR: azureTemp } })
+  assert(result.code === 0 && result.findings.length === 1 && result.findings[0].id === 'clean-model', '--changed classifies base files by their repository path, not the temporary path')
+}
+
+let changedStatsCount = 0
+const runWithStats = (label, dir, extra = [], options = {}) => {
+  const statsFile = path.join(tempRoot, `changed-stats-${++changedStatsCount}.json`)
+  const result = runCompare(label, dir, extra, { ...options, env: { ...(options.env ?? process.env), MODEL_EOL_CHANGED_STATS: statsFile } })
+  let stats = null
+  try {
+    stats = JSON.parse(fs.readFileSync(statsFile, 'utf8'))
+  } catch {
+  }
+  assert(stats?.schema === 'model-eol/changed-stats@0', `${label}: writes --changed stats`)
+  return { ...result, stats }
+}
+const retiredBase = { status: 'retired', via: 'publisher', usage: 'model-reference', threshold_days: 90, effective_scope: 'all' }
+
+{
+  const files = { '.model-eol.json': { scope: 'all', days: 30 } }
+  for (const dir of ['a', 'b', 'c']) {
+    for (let index = 0; index < 20; index++) files[`${dir}/debt${index}.py`] = 'OLD = "retired-model"\n'
+  }
+  files['c/debt0.py'] = 'OLD = "retired-model"\nNEXT = "soon-model"\n'
+  const repo = compareRepo('config narrowed to one path', files)
+  repo.write({ '.model-eol.json': { scope: 'all', days: 30, overrides: [{ paths: ['c/**'], days: 90 }] } })
+  const result = runWithStats('config narrowed to one path', repo.dir)
+  const finding = result.findings[0]
+  assert(result.code === 1 && result.findings.length === 1 && finding.id === 'soon-model' && finding.file.endsWith(path.join('c', 'debt0.py')) && sameJson(finding.changed, { reason: 'newly-actionable', inputs: ['config'], base: scheduledBase }), '--changed reports the reference a path override makes retiring and no old debt')
+  assert(result.stats?.scanned_files === 60 && result.stats.affected_files === 20 && result.stats.affected_by.config === 20 && result.stats.affected_by.file === 0, '--changed limits a path override to the files under that path')
+  assert(result.stats?.base_materialized_files > 0 && result.stats.base_materialized_files <= 20 && result.stats.candidate_findings === 21, '--changed materializes base files only under the overridden path')
+  const overridden = runWithStats('config narrowed to one path under --days', repo.dir, ['--days', '30'])
+  assert(overridden.code === 0 && overridden.findings.length === 0 && overridden.stats?.affected_by.config === 0 && overridden.stats.base_materialized_files === 0, '--changed ignores a config days change that --days overrides')
+}
+
+{
+  const files = {
+    'feeds/openai.json': compareFeed([{ id: 'drift-model' }, { id: 'retired-model', shutdown: '2020-01-01' }, { id: 'clean-model' }]),
+    'src/drift.py': 'MODEL = "drift-model"\n',
+    'src/clean.py': 'MODEL = "clean-model"\n',
+  }
+  for (let index = 0; index < 10; index++) files[`src/debt${index}.py`] = 'OLD = "retired-model"\n'
+  const repo = compareRepo('feeds narrowed to one model', files)
+  repo.write({ 'feeds/openai.json': compareFeed([{ id: 'drift-model', shutdown: '2020-01-01' }, { id: 'retired-model', shutdown: '2020-01-01' }, { id: 'clean-model' }]) })
+  const result = runWithStats('feeds narrowed to one model', repo.dir, [], { target: path.join(repo.dir, 'src'), feeds: path.join(repo.dir, 'feeds') })
+  const finding = result.findings[0]
+  assert(result.code === 1 && result.findings.length === 1 && finding.id === 'drift-model' && sameJson(finding.changed?.inputs, ['feeds']) && finding.changed.base?.status === 'ok', '--changed reports the reference a feeds change retires and no old debt')
+  assert(result.stats?.scanned_files === 12 && result.stats.affected_files === 1 && result.stats.affected_by.feeds === 1 && result.stats.base_materialized_files === 1, '--changed limits a feeds change to the files that reference the changed model')
+}
+
+{
+  const repo = compareRepo('feeds alias added', {
+    'feeds/openai.json': compareFeed([{ id: 'retired-model', shutdown: '2020-01-01' }, { id: 'clean-model' }]),
+    'src/legacy.py': 'MODEL = "legacy-name"\n',
+    'src/debt.py': 'OLD = "retired-model"\n',
+    'src/clean.py': 'MODEL = "clean-model"\n',
+  })
+  repo.write({ 'feeds/openai.json': compareFeed([{ id: 'retired-model', aliases: ['legacy-name'], shutdown: '2020-01-01' }, { id: 'clean-model' }]) })
+  const result = runWithStats('feeds alias added', repo.dir, [], { target: path.join(repo.dir, 'src'), feeds: path.join(repo.dir, 'feeds') })
+  const finding = result.findings[0]
+  assert(result.code === 1 && result.findings.length === 1 && finding.matched === 'legacy-name' && finding.id === 'retired-model' && sameJson(finding.changed, { reason: 'newly-actionable', inputs: ['feeds'], base: null }), '--changed reports an unchanged line that a new feed alias matches')
+  assert(result.stats?.affected_by.feeds === 2 && result.stats.affected_files === 2, '--changed leaves files without the changed model out of a feeds change')
+}
+
+{
+  const repo = compareRepo('route on one path', {
+    '.model-eol.json': { scope: 'all' },
+    'r/far.py': 'MODEL = "far-model"\n',
+    'r/debt.py': 'OLD = "retired-model"\n',
+    'other/far.py': 'MODEL = "far-model"\n',
+    'other/debt.py': 'OLD = "retired-model"\n',
+  })
+  repo.write({ '.model-eol.json': { scope: 'all', routes: [{ paths: ['r/**'], via: 'aws-bedrock' }] } })
+  const result = runWithStats('route on one path', repo.dir)
+  const finding = result.findings[0]
+  assert(result.code === 1 && result.findings.length === 1 && finding.file.endsWith(path.join('r', 'far.py')) && finding.via === 'aws-bedrock' && sameJson(finding.changed?.inputs, ['config']) && finding.changed.base?.status === 'scheduled', '--changed reports the reference a path route retires and no old debt')
+  assert(result.stats?.affected_by.config === 2 && result.stats.affected_files === 2, '--changed limits a route change to the files under its paths')
+}
+
+{
+  const repo = compareRepo('ignored model removed with debt', {
+    '.model-eol.json': { scope: 'all', ignore: { models: ['soon-model'] } },
+    'a.py': 'OLD = "retired-model"\n',
+    'b.py': 'NEXT = "soon-model"\n',
+  })
+  repo.write({ '.model-eol.json': { scope: 'all' } })
+  const result = runWithStats('ignored model removed with debt', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && result.findings[0].id === 'soon-model' && sameJson(result.findings[0].changed, { reason: 'newly-actionable', inputs: ['config'], base: null }), '--changed reports a reference an ignore.models removal exposes and no old debt')
+  assert(result.stats?.affected_by.config === 2 && result.stats.scanned_files === 2, '--changed treats every file as affected by a global ignore.models change')
+}
+
+{
+  const repo = compareRepo('global via change with debt', {
+    '.model-eol.json': { scope: 'all' },
+    'a.py': 'OLD = "retired-model"\n',
+    'b.py': 'MODEL = "far-model"\n',
+  })
+  repo.write({ '.model-eol.json': { scope: 'all', via: 'aws-bedrock' } })
+  const result = runWithStats('global via change with debt', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && result.findings[0].id === 'far-model' && sameJson(result.findings[0].changed?.inputs, ['config']), '--changed reports a reference a global via change retires and no old debt')
+  assert(result.stats?.affected_by.config === 2 && result.stats.scanned_files === 2, '--changed treats every file as affected by a global via change')
+}
+
+{
+  const waiver = { model: 'retired-model', reason: 'migrating', owner: 'platform', expires: '2099-01-01' }
+  const repo = compareRepo('waiver removed on one path', {
+    '.model-eol.json': { scope: 'all', overrides: [{ paths: ['w/**'], waivers: [waiver] }] },
+    'w/a.py': 'OLD = "retired-model"\n',
+    'x/b.py': 'OLD = "retired-model"\n',
+  })
+  repo.write({ '.model-eol.json': { scope: 'all' } })
+  const result = runWithStats('waiver removed on one path', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && result.findings[0].file.endsWith(path.join('w', 'a.py')) && sameJson(result.findings[0].changed, { reason: 'newly-actionable', inputs: ['config'], base: retiredBase }), '--changed reports a reference whose path waiver the change removes')
+  assert(result.stats?.affected_by.config === 1, '--changed limits a waiver change to the files it covers')
+}
+
+{
+  const before = { scope: 'all', days: 30, overrides: [{ paths: ['a/**'], days: 60 }, { paths: ['b/**'], scope: 'direct' }] }
+  const repo = compareRepo('config edit with no effect', {
+    '.model-eol.json': before,
+    'a/debt.py': 'OLD = "retired-model"\n',
+    'a/next.py': 'NEXT = "soon-model"\n',
+    'b/debt.py': 'OLD = "retired-model"\n',
+    'c.py': 'NEXT = "soon-model"\n',
+  })
+  repo.write({ '.model-eol.json': `${JSON.stringify({ issues: { enabled: false }, overrides: [before.overrides[1], before.overrides[0]], days: 30, scope: 'all' }, null, 2)}\n` })
+  const result = runWithStats('config edit with no effect', repo.dir)
+  assert(result.code === 0 && result.findings.length === 0, '--changed reports nothing for a config edit with no effect')
+  assert(result.stats?.affected_by.config === 0 && result.stats.affected_files === 0 && result.stats.base_materialized_files === 0, '--changed treats no file as affected by a reformatted config with reordered equivalent overrides')
+}
+
+{
+  const repo = compareRepo('invalid base config with stats', {
+    '.model-eol.json': '{ invalid',
+    'a.py': 'OLD = "retired-model"\n',
+    'b.py': 'MODEL = "clean-model"\n',
+  })
+  repo.write({ '.model-eol.json': { scope: 'all' } })
+  const result = runWithStats('invalid base config with stats', repo.dir)
+  const changed = result.findings[0]?.changed
+  assert(result.code === 1 && result.findings.length === 1 && changed?.reason === 'base-unavailable' && changed.message.includes('HEAD:.model-eol.json'), '--changed still reports base-unavailable when the base config cannot load')
+  assert(result.stats?.affected_by.config === 2 && result.stats.scanned_files === 2, '--changed treats every file as affected when the base config cannot load')
+  const unwritable = runCompare('unwritable stats file', repo.dir, [], { env: { ...process.env, MODEL_EOL_CHANGED_STATS: tempRoot } })
+  assert(unwritable.code === 1 && unwritable.findings.length === 1 && unwritable.err.split('\n').filter(line => line.includes('warning')).length === 1, '--changed warns once and keeps its exit code when the stats file cannot be written')
+}
+
+{
+  const routes = [{ paths: ['**'], via: 'aws-bedrock' }]
+  const repo = compareRepo('scope widened', {
+    '.model-eol.json': { scope: 'direct', routes },
+    'c/s.py': 'M = "far-model"\n',
+    'a/debt.py': 'OLD = "retired-model"\n',
+  })
+  repo.write({ '.model-eol.json': { scope: 'all', routes } })
+  const result = runWithStats('scope widened', repo.dir)
+  const far = result.findings.find(finding => finding.id === 'far-model')
+  assert(result.code === 1 && result.findings.length === 2 && sameJson(far?.changed, { reason: 'newly-actionable', inputs: ['config'], base: { status: 'retired', via: 'aws-bedrock', usage: 'cloud-provider', threshold_days: 90, effective_scope: 'direct' } }), '--changed reports routed cloud references a scope change from direct to all brings into scope')
+  assert(result.stats?.affected_by.config === 2, '--changed treats every file as affected by a global scope change')
+}
+
+{
+  const repo = compareRepo('assume-unchanged edit', {
+    '.model-eol.json': { scope: 'all' },
+    'c/s.py': 'M = "clean-model"\n',
+    'a/debt.py': 'OLD = "retired-model"\n',
+  })
+  assert(repo.git(['update-index', '--assume-unchanged', 'c/s.py']).status === 0, 'assume-unchanged test marks the file')
+  repo.write({ '.model-eol.json': { scope: 'all', issues: { enabled: false } }, 'c/s.py': 'M = "retired-model"\n' })
+  const result = runCompare('assume-unchanged edit', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && result.findings[0].file.endsWith(path.join('c', 's.py')) && sameJson(result.findings[0].changed, { reason: 'newly-actionable', inputs: ['file'], base: null }), '--changed compares an assume-unchanged file that git diff does not show')
+  const skipped = compareRepo('skip-worktree edit', { 'b.py': 'M = "clean-model"\n' })
+  assert(skipped.git(['update-index', '--skip-worktree', 'b.py']).status === 0, 'skip-worktree test marks the file')
+  skipped.write({ 'b.py': 'M = "retired-model"\n' })
+  const skippedResult = runCompare('skip-worktree edit', skipped.dir)
+  assert(skippedResult.code === 1 && skippedResult.findings.length === 1 && sameJson(skippedResult.findings[0].changed, { reason: 'newly-actionable', inputs: ['file'], base: null }), '--changed compares a skip-worktree file that git diff does not show')
+}
+
+{
+  const stamp = new Date('2021-03-04T05:06:07Z')
+  const hideEdit = repo => {
+    const file = path.join(repo.dir, 'c', 's.py')
+    fs.utimesSync(file, stamp, stamp)
+    repo.git(['update-index', '--refresh'])
+    fs.writeFileSync(file, 'M="retired-model"\n')
+    fs.utimesSync(file, stamp, stamp)
+    return repo.git(['diff', 'HEAD', '--name-only']).stdout.includes('c/s.py')
+  }
+  const repo = compareRepo('stat-hidden edit', {
+    '.model-eol.json': { scope: 'all' },
+    'c/s.py': 'M = "clean-model"\n',
+    'a/debt.py': 'OLD = "retired-model"\n',
+  }, { 'core.trustctime': 'false' })
+  assert(!hideEdit(repo), 'stat-hidden test makes a same-size edit that git diff does not show')
+  repo.write({ '.model-eol.json': { scope: 'all', issues: { enabled: false } } })
+  const result = runCompare('stat-hidden edit', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && result.findings[0].file.endsWith(path.join('c', 's.py')) && sameJson(result.findings[0].changed, { reason: 'newly-actionable', inputs: ['file'], base: null }), '--changed compares content when index stat data hides an edit next to an unrelated config edit')
+  const alone = compareRepo('stat-hidden edit alone', { 'c/s.py': 'M = "clean-model"\n' }, { 'core.trustctime': 'false' })
+  assert(!hideEdit(alone), 'stat-hidden test hides the edit without a config change')
+  const aloneResult = runCompare('stat-hidden edit alone', alone.dir)
+  assert(aloneResult.code === 1 && aloneResult.findings.length === 1 && sameJson(aloneResult.findings[0].changed?.inputs, ['file']), '--changed compares content when index stat data hides the only edit')
+}
+
+{
+  for (const name of ['"x".py', '.env.x\r']) {
+    const repo = compareRepo(`hidden edit to ${JSON.stringify(name)}`, {
+      '.model-eol.json': { scope: 'all' },
+      [name]: 'M = "clean-model"\n',
+      x: 'M = "clean-model"\n',
+      '.env.x': 'M = "clean-model"\n',
+    })
+    assert(repo.git(['update-index', '--assume-unchanged', '--', name]).status === 0, `hidden edit test marks ${JSON.stringify(name)} assume-unchanged`)
+    fs.writeFileSync(path.join(repo.dir, name), 'M = "retired-model"\n')
+    repo.write({ '.model-eol.json': { scope: 'all', issues: { enabled: false } } })
+    const result = runCompare(`hidden edit to ${JSON.stringify(name)}`, repo.dir)
+    assert(result.code === 1 && result.findings.length === 1 && result.findings[0].file.endsWith(name), `--changed hashes ${JSON.stringify(name)} itself, not the file git hash-object --stdin-paths would read`)
+  }
+}
+
+{
+  const repo = compareRepo('assume-unchanged file left alone', {
+    '.model-eol.json': { scope: 'all', days: 30 },
+    'c/s.py': 'M = "soon-model"\n',
+  })
+  assert(repo.git(['update-index', '--assume-unchanged', 'c/s.py']).status === 0, 'unedited assume-unchanged test marks the file')
+  repo.write({ '.model-eol.json': { scope: 'all', days: 400 } })
+  const result = runCompare('assume-unchanged file left alone', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && sameJson(result.findings[0].changed, { reason: 'newly-actionable', inputs: ['config'], base: scheduledBase }), '--changed does not list file for an assume-unchanged file nobody edited')
+  const ignoreStat = compareRepo('ignoreStat repository', {
+    '.model-eol.json': { scope: 'all', days: 30 },
+    'c/s.py': 'M = "soon-model"\n',
+  }, { 'core.ignoreStat': 'true' })
+  assert(ignoreStat.git(['rm', '-q', '--cached', '-r', '.']).status === 0 && ignoreStat.git(['add', '-A']).status === 0 && ignoreStat.git(['ls-files', '-v', 'c/s.py']).stdout.startsWith('h '), 'ignoreStat test marks every entry assume-unchanged')
+  ignoreStat.write({ '.model-eol.json': { scope: 'all', days: 400 } })
+  const ignoreStatResult = runCompare('ignoreStat repository', ignoreStat.dir)
+  assert(ignoreStatResult.code === 1 && ignoreStatResult.findings.length === 1 && sameJson(ignoreStatResult.findings[0].changed?.inputs, ['config']), '--changed does not list file for unedited files under core.ignoreStat')
+}
+
+{
+  const dir = path.join(tempRoot, 'long-listing-repo')
+  const deep = path.join(dir, ...['a', 'b', 'c'].map(letter => letter.repeat(200)))
+  fs.mkdirSync(deep, { recursive: true })
+  for (let index = 0; index < 1500; index++) fs.writeFileSync(path.join(deep, `${String(index).padStart(5, '0')}-${'n'.repeat(140)}.txt`), '')
+  fs.writeFileSync(path.join(dir, 'app.py'), 'M = "retired-model"\n')
+  const git = args => spawnSync('git', args, { cwd: dir, encoding: 'utf8', maxBuffer: 1 << 28 })
+  assert(git(['init', '-q']).status === 0 && git(['add', '-A']).status === 0, 'long listing test stages its files')
+  assert(git(['ls-files', '-z', '--stage']).stdout.length > 1024 * 1024, 'long listing test produces more than 1 MiB of ls-files output')
+  const result = run(['check', dir, '--feeds', compareFeeds, '--json'])
+  assert(result.code === 1 && JSON.parse(result.out || '{}').scan_notes?.length === 0, 'check lists a repository whose git file listing exceeds 1 MiB')
+}
+
+{
+  const repo = compareRepo('fsmonitor hides an edit', { 'app.py': 'M = "clean-model"\n' })
+  const hook = path.join(tempRoot, 'fsmonitor-reports-nothing')
+  fs.writeFileSync(hook, "#!/bin/sh\nprintf 'token\\0'\n", { mode: 0o755 })
+  repo.git(['config', 'core.fsmonitor', hook])
+  repo.git(['status', '--short'])
+  repo.git(['status', '--short'])
+  repo.write({ 'app.py': 'M = "retired-model"\n' })
+  assert(repo.git(['diff', 'HEAD', '--name-only']).stdout === '', 'fsmonitor test hook hides the edit from git diff')
+  const result = runCompare('fsmonitor hides an edit', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && result.findings[0].changed?.reason === 'added-line', '--changed does not let an fsmonitor hook hide an edit')
+}
+
+{
+  const repo = compareRepo('diff larger than 1 MiB', { 'app.py': 'M = "clean-model"\n' })
+  repo.write({ 'app.py': 'M = "clean-model"\nNEW = "retired-model"\n', 'assets/data.json': `${'x'.repeat(99)}\n`.repeat(15000) })
+  assert(repo.git(['add', '-A']).status === 0, 'large diff test stages the large scannable file')
+  const result = runWithStats('diff larger than 1 MiB', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && result.findings[0].changed?.reason === 'added-line' && result.stats?.diff_bytes > 1024 * 1024, '--changed reads a diff larger than 1 MiB')
+}
+
+const sameAsFullDiff = (dir, includeDocs = false) => {
+  const restricted = changedLinesForTargets([dir], 'HEAD', { includeDocs })
+  const full = changedLinesForTargets([dir], 'HEAD', { includeDocs, fullDiff: true })
+  const scanned = absolute => isScannable(absolute, includeDocs) && !path.relative(full.gitRoot, absolute).split(path.sep).some(part => SKIP_DIRS.has(part))
+  const view = (diff, keep) => JSON.stringify([
+    [...diff.added].filter(key => keep(key.slice(0, key.lastIndexOf(':')))).sort(),
+    [...diff.files].filter(([absolute]) => keep(absolute)).sort(([left], [right]) => left < right ? -1 : 1),
+  ])
+  return view(restricted, restricted.stats.mode === 'narrow' ? () => true : scanned) === view(full, scanned)
+}
+const largeBinary = crypto.randomBytes(9 * 1024 * 1024)
+const addLargeBinary = repo => {
+  fs.writeFileSync(path.join(repo.dir, 'large.bin'), largeBinary)
+  return repo.git(['add', 'large.bin']).status === 0
+}
+const repoLines = (repo, result) => result.findings.map(finding => `${path.relative(fs.realpathSync(repo.dir), path.resolve(finding.file)).split(path.sep).join('/')}:${finding.line}:${finding.changed?.reason}`).sort().join(',')
+
+{
+  const repo = compareRepo('binary file in the change', { 'app.py': 'M = "clean-model"\n' })
+  repo.write({ 'app.py': 'M = "clean-model"\nNEW = "retired-model"\n' })
+  assert(addLargeBinary(repo), 'binary diff test stages the binary file')
+  const result = runWithStats('binary file in the change', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && result.findings[0].line === 2 && result.findings[0].changed?.reason === 'added-line', '--changed reports an added line next to a binary file')
+  assert(result.stats?.diff_mode === 'narrow' && result.stats.diff_dropped_bytes === largeBinary.length && result.stats.diff_paths === 1 && result.stats.diff_runs === 1 && result.stats.diff_bytes < 64 * 1024 && result.stats.diff_fallback === false, '--changed does not diff a binary file the scanner never reads')
+  assert(changedLinesForTargets([repo.dir], 'HEAD', { fullDiff: true }).stats.bytes > largeBinary.length && sameAsFullDiff(repo.dir), '--changed diff_bytes would expose a diffed binary file, and the scannable diff matches the full diff')
+  assert(repo.commitAll('large binary') && repo.git(['rm', '-q', 'large.bin']).status === 0, 'binary deletion test removes the committed binary file')
+  repo.write({ 'app.py': 'M = "clean-model"\nNEW = "retired-model"\nNEXT = "retired-model"\n' })
+  const deleted = runWithStats('binary file deleted in the change', repo.dir)
+  assert(deleted.code === 1 && deleted.findings.length === 1 && deleted.findings[0].line === 3 && deleted.stats?.diff_mode === 'narrow' && deleted.stats.diff_dropped_bytes === largeBinary.length, '--changed counts the base size of a deleted binary file it does not diff')
+}
+
+{
+  const repo = compareRepo('small binary file in the change', { 'app.py': 'M = "clean-model"\n', 'logo.png': 'x' })
+  repo.write({ 'app.py': 'M = "clean-model"\nNEW = "retired-model"\n', 'logo.png': crypto.randomBytes(64 * 1024).toString('latin1') })
+  const result = runWithStats('small binary file in the change', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && result.stats?.diff_mode === 'full' && result.stats.diff_dropped_bytes > 64 * 1024 && result.stats.diff_runs === 1 && result.stats.diff_bytes > 64 * 1024, '--changed runs the single full diff when the dropped files print little')
+}
+
+{
+  const files = {}
+  for (let index = 0; index < 300; index++) files[`src/m${index}.py`] = `A = ${index}\n`
+  const repo = compareRepo('many text files change', files)
+  for (let index = 0; index < 300; index++) files[`src/m${index}.py`] = `A = ${index}\n${index % 30 === 0 ? 'NEW = "retired-model"\n' : 'B = 1\n'}`
+  repo.write({ ...files, 'notes.txt': 'x\n' })
+  const result = runWithStats('many text files change', repo.dir)
+  assert(result.code === 1 && result.findings.length === 10 && result.stats?.diff_mode === 'full' && result.stats.diff_runs === 1 && result.stats.diff_paths === 0, '--changed runs the single full diff for a text-only change')
+}
+
+{
+  const files = {}
+  for (let index = 0; index < 600; index++) files[`src/m${index}.py`] = `A = ${index}\n`
+  const repo = compareRepo('many text files and a binary change', files)
+  for (let index = 0; index < 600; index++) files[`src/m${index}.py`] = `A = ${index}\nB = 1\n`
+  repo.write(files)
+  assert(addLargeBinary(repo), 'kept-count threshold test stages the binary file')
+  const result = runWithStats('many text files and a binary change', repo.dir)
+  assert(result.code === 0 && result.stats?.diff_mode === 'full' && result.stats.diff_dropped_bytes === largeBinary.length && result.stats.diff_runs === 1, '--changed runs the single full diff when the dropped bytes are small next to the kept path count')
+}
+
+{
+  const repo = compareRepo('symlink not sniffed', { 'app.py': 'M = "clean-model"\n' })
+  fs.symlinkSync('target.dat', path.join(repo.dir, 'link.bin'))
+  assert(repo.commitAll('link'), 'symlink sniff test commits a symlink')
+  fs.writeFileSync(path.join(repo.dir, 'target.dat'), Buffer.alloc(4096))
+  fs.rmSync(path.join(repo.dir, 'link.bin'))
+  fs.symlinkSync('./target.dat', path.join(repo.dir, 'link.bin'))
+  repo.write({ 'app.py': 'M = "clean-model"\nNEW = "retired-model"\n' })
+  const result = runWithStats('symlink not sniffed', repo.dir, ['--allow-incomplete'])
+  assert(result.code === 1 && result.findings.length === 1 && result.stats?.diff_dropped_bytes === 2, '--changed sizes a symlink by its link text and never opens its target')
+}
+
+{
+  const lock = `${'x'.repeat(99)}\n`.repeat(95000)
+  const repo = compareRepo('large text and binary files in the change', { 'app.py': 'A = 1\n', 'data/big.lock': lock, 'data/same.lock': `y${lock}` })
+  fs.writeFileSync(path.join(repo.dir, 'data', 'weights.bin'), largeBinary)
+  assert(repo.commitAll('weights'), 'large file test commits a large binary file')
+  repo.write({ 'app.py': 'A = 1\nNEW = "retired-model"\n', 'data/big.lock': `changed\n${lock}` })
+  const edited = runWithStats('large text file edited by one line', repo.dir)
+  assert(edited.code === 1 && edited.findings.length === 1 && edited.stats?.diff_mode === 'full' && edited.stats.diff_dropped_bytes < 64, '--changed counts only the size change of a large text file edited by one line')
+  fs.mkdirSync(path.join(repo.dir, 'moved'))
+  assert(repo.commitAll('edit') && repo.git(['mv', 'data/big.lock', 'moved/other.lock']).status === 0 && repo.git(['mv', 'data/same.lock', 'moved/same.lock']).status === 0, 'move test moves the large text files')
+  repo.write({ 'app.py': 'A = 1\nNEW = "retired-model"\nNEXT = "retired-model"\n' })
+  const moved = runWithStats('large text files moved unchanged', repo.dir)
+  assert(moved.code === 1 && moved.findings.length === 1 && moved.stats?.diff_mode === 'full' && moved.stats.diff_dropped_bytes === 0, '--changed counts nothing for large files moved unchanged, with or without a new name')
+  assert(repo.commitAll('move'), 'binary edit test commits the move')
+  const weights = Buffer.from(largeBinary)
+  weights[weights.length - 1] ^= 1
+  repo.write({ 'app.py': 'A = 1\nNEW = "retired-model"\nNEXT = "retired-model"\nLAST = "retired-model"\n' })
+  fs.writeFileSync(path.join(repo.dir, 'data', 'weights.bin'), weights)
+  const binary = runWithStats('large binary file edited', repo.dir)
+  const deletedCode = compareRepo('large scannable file deleted', { 'app.py': 'A = 1\n', 'gen/big.py': lock })
+  assert(deletedCode.git(['rm', '-q', '-r', 'gen']).status === 0, 'deletion test removes the large scannable file')
+  deletedCode.write({ 'app.py': 'A = 1\nNEW = "retired-model"\n' })
+  const deletion = runWithStats('large scannable file deleted', deletedCode.dir)
+  assert(deletion.code === 1 && deletion.findings.length === 1 && deletion.stats?.diff_mode === 'full' && deletion.stats.diff_dropped_bytes === 0, '--changed counts nothing for a deleted file the scanner reads, as a rename source would be diffed anyway')
+  assert(binary.code === 1 && binary.findings.length === 1 && binary.stats?.diff_mode === 'narrow' && binary.stats.diff_dropped_bytes === 2 * largeBinary.length && binary.stats.diff_paths === 1, '--changed counts both sides of an edited binary file and narrows the diff')
+}
+
+{
+  const repo = compareRepo('gitlink named like a scannable file', { '.model-eol.json': { ignore: { paths: ['x.py'] } }, 'app.py': 'A = 1\n' }, { 'diff.submodule': 'log' })
+  const commit = () => repo.git(['rev-parse', 'HEAD']).stdout.trim()
+  assert(repo.git(['update-index', '--add', '--cacheinfo', `160000,${commit()},x.py`]).status === 0 && repo.git(['commit', '-qm', 'gitlink']).status === 0, 'gitlink test commits a gitlink named x.py')
+  assert(repo.git(['update-index', '--cacheinfo', `160000,${commit()},x.py`]).status === 0, 'gitlink test moves the gitlink to another commit')
+  fs.mkdirSync(path.join(repo.dir, 'x.py'))
+  repo.write({ 'app.py': 'A = 1\nNEW = "retired-model"\n' })
+  assert(addLargeBinary(repo) && /^:160000 160000 .* M\tx\.py$/m.test(repo.git(['diff', '--raw', 'HEAD']).stdout), 'gitlink test changes the gitlink and adds a large binary file')
+  const result = runWithStats('gitlink named like a scannable file', repo.dir)
+  assert(result.code === 1 && repoLines(repo, result) === 'app.py:2:added-line' && result.stats?.diff_mode === 'narrow' && result.stats.diff_paths === 1 && result.stats.diff_fallback === false, '--changed leaves a gitlink named like a scannable file out of the narrowed diff')
+}
+
+{
+  const repo = compareRepo('-diff attribute with the scannable diff', { 'app.py': 'M = "clean-model"\n', 'logo.png': 'x' })
+  repo.write({ '.gitattributes': '*.py -diff\n', 'app.py': 'M = "clean-model"\nNEW = "retired-model"\n', 'logo.png': 'y' })
+  assert(addLargeBinary(repo), '-diff test stages the binary file')
+  const result = runWithStats('-diff attribute with the scannable diff', repo.dir)
+  assert(result.code === 1 && result.findings.length === 1 && result.findings[0].line === 2 && result.findings[0].changed?.reason === 'added-line' && result.stats?.diff_mode === 'narrow' && result.stats.diff_paths === 1 && result.stats.diff_fallback === false, '--changed still forces a -diff .py file to text when it diffs only scannable files')
+}
+
+{
+  const debt = `OLD = "retired-model"\n${Array.from({ length: 12 }, (_, index) => `KEEP_${index} = ${index}\n`).join('')}`
+  const renamed = (label, from, to, extra = []) => {
+    const repo = compareRepo(label, { [from]: debt }, { 'diff.renames': 'false' })
+    fs.rmSync(path.join(repo.dir, from))
+    repo.write({ [to]: `${debt}NEW = "retired-model"\n` })
+    assert(repo.git(['add', '-A']).status === 0 && addLargeBinary(repo), `${label}: stages the rename`)
+    return { ...runWithStats(label, repo.dir, extra), same: sameAsFullDiff(repo.dir, extra.includes('--include-docs')) }
+  }
+  const lines = result => result.findings.map(finding => `${path.basename(finding.file)}:${finding.line}:${finding.changed?.reason}`).join(',')
+  const paired = result => result.stats?.diff_mode === 'narrow' && result.stats.diff_paths === 2 && result.stats.diff_fallback === false && result.same
+  const edited = renamed('edited rename of a scannable file', 'old/app.py', 'new/app.py')
+  assert(edited.code === 1 && lines(edited) === 'app.py:14:added-line' && paired(edited), '--changed diffs both sides of an edited rename and keeps old debt out')
+  const intoCode = renamed('rename from a text file to a .py file', 'a.txt', 'a.py')
+  assert(intoCode.code === 1 && lines(intoCode) === 'a.py:1:newly-actionable,a.py:14:added-line' && paired(intoCode), '--changed pairs a .txt to .py rename and reports the reference the base scan never read')
+  const intoCodeDocs = renamed('rename from a text file to a .py file with docs', 'a.txt', 'a.py', ['--include-docs'])
+  assert(intoCodeDocs.code === 1 && lines(intoCodeDocs) === 'a.py:14:added-line' && paired(intoCodeDocs), '--changed pairs a .txt to .py rename and keeps old debt out when docs are scanned')
+  const outOfCode = renamed('rename from a .py file to a text file', 'a.py', 'a.txt')
+  assert(outOfCode.code === 0 && outOfCode.findings.length === 0 && outOfCode.stats?.diff_runs === 0 && outOfCode.same, '--changed runs no content diff for a rename to a name the scanner does not read')
+  const outOfCodeDocs = renamed('rename from a .py file to a text file with docs', 'a.py', 'a.txt', ['--include-docs'])
+  assert(outOfCodeDocs.code === 1 && lines(outOfCodeDocs) === 'a.txt:14:added-line' && paired(outOfCodeDocs), '--changed pairs a .py to .txt rename when docs are scanned')
+}
+
+{
+  const long = ['d', 'e', 'f'].map(letter => letter.repeat(200)).join('/')
+  const body = index => Array.from({ length: 10 }, (_, line) => `V_${index}_${line} = "${crypto.createHash('sha256').update(`${index}:${line}`).digest('hex')}"\n`).join('')
+  const name = index => `${long}/${String(index).padStart(3, '0')}.py`
+  const files = {}
+  for (let index = 0; index < 400; index++) files[name(index)] = `OLD = "retired-model"\n${body(index)}`
+  const repo = compareRepo('scannable diff in chunks', files)
+  const expected = []
+  for (let index = 0; index < 400; index++) {
+    if (index % 4 < 2) {
+      repo.write({ [name(index)]: `NEW = "retired-model"\nOLD = "retired-model"\n${body(index)}` })
+      expected.push(`${name(index)}:1`)
+    } else if (index % 4 === 2) {
+      fs.rmSync(path.join(repo.dir, name(index)))
+      repo.write({ [`${long}/r${index}.py`]: `OLD = "retired-model"\n${body(index)}NEW = "retired-model"\n` })
+      expected.push(`${long}/r${index}.py:12`)
+    }
+  }
+  assert(repo.git(['add', '-A']).status === 0 && addLargeBinary(repo), 'chunked diff test stages the change')
+  const result = runWithStats('scannable diff in chunks', repo.dir)
+  assert(result.code === 1 && repoLines(repo, result) === expected.map(entry => `${entry}:added-line`).sort().join(','), '--changed reports every added line across chunked diffs and keeps old debt out')
+  assert(result.stats?.diff_mode === 'narrow' && result.stats.diff_runs >= 3 && result.stats.diff_paths === 400 && result.stats.diff_fallback === false && sameAsFullDiff(repo.dir), '--changed splits long path lists into at least three diffs whose merged result matches the full diff')
+}
+
+{
+  const repo = compareRepo('only unscannable files change', { 'app.py': 'OLD = "retired-model"\n', 'notes.txt': 'x\n', 'logo.png': 'x' })
+  repo.write({ 'notes.txt': 'NEW = "retired-model"\n', 'logo.png': 'y', 'node_modules/pkg/index.js': 'NEW = "retired-model"\n' })
+  fs.writeFileSync(path.join(repo.dir, 'weights.bin'), crypto.randomBytes(64 * 1024))
+  assert(repo.git(['add', '-A']).status === 0, 'unscannable-only test stages the change')
+  const result = runWithStats('only unscannable files change', repo.dir)
+  assert(result.code === 0 && result.findings.length === 0 && result.stats?.diff_runs === 0 && result.stats.diff_paths === 0 && result.stats.diff_bytes === 0 && sameAsFullDiff(repo.dir), '--changed runs no content diff when no changed file is scannable')
+}
+
+{
+  const source = Array.from({ length: 40 }, (_, index) => index === 19 ? 'MODEL = "retired-model"' : `line_${index} = 'value number ${index} for the source file'`)
+  const edit = count => `${source.map((line, index) => index < count ? line.replace('value', 'VALUE') : line).join('\n')}\n`
+  const repo = compareRepo('rename pairing that a narrower diff changes', {
+    'p/x.py': `${source.join('\n')}\n`,
+    'q/x.py': Array.from({ length: 40 }, (_, index) => `other_${index} = ${index} * 7 + 3  # unrelated\n`).join(''),
+  })
+  fs.rmSync(path.join(repo.dir, 'p'), { recursive: true })
+  fs.rmSync(path.join(repo.dir, 'q'), { recursive: true })
+  repo.write({ 't/z.py': edit(2), 'r/x.py': edit(6) })
+  assert(repo.git(['add', '-A']).status === 0 && addLargeBinary(repo), 'pairing test stages the change')
+  const listed = args => repo.git(['diff', '--find-renames', '--name-status', 'HEAD', ...args]).stdout
+  assert(/^R\d*\tp\/x\.py\tt\/z\.py$/m.test(listed([])), 'pairing test: the full listing pairs p/x.py with t/z.py')
+  const narrowed = /^R\d*\tp\/x\.py\tr\/x\.py$/m.test(listed(['--', 'p/x.py', 't/z.py', 'r/x.py']))
+  const result = runWithStats('rename pairing that a narrower diff changes', repo.dir)
+  assert(result.code === 1 && repoLines(repo, result) === 'r/x.py:20:added-line' && result.stats?.diff_fallback === narrowed && sameAsFullDiff(repo.dir), `--changed falls back to the full diff when the scannable diff pairs a rename differently (git pairs it differently: ${narrowed})`)
+}
+
+{
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim()
+  const shim = path.join(tempRoot, 'git-pathspec-matches-nothing')
+  fs.mkdirSync(shim)
+  fs.writeFileSync(path.join(shim, 'git'), `#!/bin/sh\ncontent=0\nfor argument in "$@"; do\n  [ "$argument" = "--unified=0" ] && content=1\ndone\nif [ "$content" = 1 ]; then\n  for argument in "$@"; do\n    shift\n    [ "$argument" = "b.py" ] && argument=no-such-file.py\n    set -- "$@" "$argument"\n  done\nfi\nexec ${JSON.stringify(realGit)} "$@"\n`, { mode: 0o755 })
+  const repo = compareRepo('kept path missing from the scannable diff', { 'a.py': 'A = 1\n', 'b.py': 'B = 1\n' })
+  repo.write({ 'a.py': 'A = 1\nNEW = "retired-model"\n', 'b.py': 'B = 1\nNEW = "retired-model"\n' })
+  assert(addLargeBinary(repo), 'missing-path test stages the binary file')
+  const result = runWithStats('kept path missing from the scannable diff', repo.dir, [], { env: { ...process.env, PATH: `${shim}${path.delimiter}${process.env.PATH}` } })
+  assert(result.code === 1 && repoLines(repo, result) === 'a.py:2:added-line,b.py:2:added-line' && result.stats?.diff_mode === 'full' && result.stats.diff_fallback === true, '--changed falls back to the full diff when a kept path is missing from the scannable diff')
+}
+
+{
+  const nfd = 'café.py'
+  const repo = compareRepo('NFD name under core.precomposeUnicode', { [nfd]: 'A = "clean-model"\n' }, { 'core.precomposeUnicode': 'false' })
+  repo.git(['config', 'core.precomposeUnicode', 'true'])
+  fs.appendFileSync(path.join(repo.dir, '.git', 'info', 'exclude'), 'caf\u00e9.py\n')
+  fs.writeFileSync(path.join(repo.dir, nfd), 'A = "clean-model"\nNEW = "retired-model"\n')
+  assert(repo.git(['add', '-u']).status === 0 && addLargeBinary(repo), 'NFD test stages the change')
+  const result = runWithStats('NFD name under core.precomposeUnicode', repo.dir)
+  const found = result.findings.map(finding => `${finding.line}:${finding.changed?.reason}`).join(',')
+  assert(result.code === 1 && found === '2:added-line' && result.stats?.diff_fallback === (process.platform === 'darwin'), '--changed reports an added line in an NFD-named file that core.precomposeUnicode hides from a narrowed pathspec')
+}
+
+{
+  const repo = compareRepo('unreadable base blob of an unscanned file', { 'app.py': 'A = 1\n', 'logo.png': 'unique png content 12345' })
+  const oid = repo.git(['rev-parse', 'HEAD:logo.png']).stdout.trim()
+  repo.write({ 'app.py': 'A = 1\nNEW = "retired-model"\n', 'logo.png': 'zz' })
+  assert(repo.git(['add', '-A']).status === 0 && addLargeBinary(repo), 'unreadable base blob test stages the change')
+  fs.rmSync(path.join(repo.dir, '.git', 'objects', oid.slice(0, 2), oid.slice(2)))
+  const result = runWithStats('unreadable base blob of an unscanned file', repo.dir)
+  assert(result.code === 1 && repoLines(repo, result) === 'app.py:2:added-line' && result.stats?.diff_mode === 'narrow', '--changed does not read the base blob of a file the scanner never reads when it narrows the diff')
+  const small = compareRepo('unreadable base blob without narrowing', { 'app.py': 'A = 1\n', 'logo.png': 'other unique png content 67890' })
+  const smallOid = small.git(['rev-parse', 'HEAD:logo.png']).stdout.trim()
+  small.write({ 'app.py': 'A = 1\nNEW = "retired-model"\n', 'logo.png': 'zz' })
+  fs.rmSync(path.join(small.dir, '.git', 'objects', smallOid.slice(0, 2), smallOid.slice(2)))
+  const failed = runCompare('unreadable base blob without narrowing', small.dir, [], { json: false })
+  assert(failed.code === 2 && failed.err.includes('--changed failed'), '--changed still fails when the single full diff cannot read a base blob')
+}
+
+{
+  const headFeed = compareFeed([{ id: 'retired-model', shutdown: '2020-01-01' }, { id: 'clean-model' }])
+  const repo = compareRepo('base feed names differing in case', {
+    'feeds/openai.json': compareFeed([{ id: 'retired-model', shutdown: '2020-01-01' }]),
+    'src/app.py': 'M = "clean-model"\n',
+  })
+  const other = path.join(tempRoot, 'case-collision-feed.json')
+  fs.writeFileSync(other, compareFeed([{ id: 'other-model' }]))
+  const blob = repo.git(['hash-object', '-w', other]).stdout.trim()
+  assert(repo.git(['update-index', '--add', '--cacheinfo', `100644,${blob},feeds/OPENAI.json`]).status === 0 && repo.git(['commit', '-qm', 'case']).status === 0, 'case collision test commits a second feed name differing in case')
+  repo.write({ 'feeds/openai.json': headFeed, 'src/app.py': 'M = "clean-model"\nNEW = "retired-model"\n' })
+  const result = runCompare('base feed names differing in case', repo.dir, [], { target: path.join(repo.dir, 'src'), feeds: path.join(repo.dir, 'feeds') })
+  assert(result.code === 1 && result.findings.length === 1 && result.findings[0].changed?.reason === 'added-line', '--changed falls back to every file affected when the early base inputs cannot be copied')
+}
+
+{
+  const output = formatCheck({
+    findings: [{
+      file: 'app.py', line: 1, matched: 'retired-model', status: 'retired', shutdown: '2020-01-01', days: -10, threshold_days: 90, via: 'publisher',
+      changed: { reason: 'base-unavailable', message: 'bad\nconfig\u001b[31m' },
+    }],
+    bad: [],
+    scannedFiles: 1,
+    days: 90,
+    scope: 'all',
+  })
+  assert(output.includes('  [base unavailable: bad\\nconfig\\x1b[31m]') && !output.includes('newly actionable'), 'check human output labels base-unavailable plainly and escapes control characters in a base-unavailable message')
+}
 
 const missing = run(['inventory', path.join(tempRoot, 'does-not-exist'), path.join(root, 'test/fixture'), '--json'])
 assert(missing.code === 0, 'missing target does not abort valid targets')
@@ -1360,6 +2607,40 @@ const distributorTentativeFloor = lifecycleFor({
 })
 assert(distributorTentativeFloor.status === 'scheduled' && distributorTentativeFloor.via === 'aws-bedrock', 'a distributor tentative floor remains scheduled on its own clock')
 assert(distributorTentativeFloor.safe_until === '2026-09-01' && distributorTentativeFloor.days === -2, 'publisher notice policy never extends a distributor tentative floor')
+const undatedDistributorEntry = { id: 'undated-distributor-model', distributions: [{ via: 'azure-ai-foundry', status: 'active' }] }
+const undatedFloorOptions = { days: 30, today: tentativeToday, policy: tentativePolicy, generated: '2026-08-18T00:00:00Z' }
+const undatedPublisherClock = lifecycleFor(undatedDistributorEntry, undatedFloorOptions)
+const undatedDistributorClock = lifecycleFor(undatedDistributorEntry, { ...undatedFloorOptions, via: 'azure-ai-foundry' })
+assert(
+  undatedPublisherClock.safe_until === '2026-10-17' &&
+    undatedDistributorClock.status === 'ok' && undatedDistributorClock.via === 'azure-ai-foundry' && undatedDistributorClock.safe_until === null,
+  'publisher notice policy sets safe_until on the publisher clock but not on an undated distributor clock',
+)
+const utcFloor = generated => lifecycleFor({ id: 'utc-floor-model' }, { days: 30, today: tentativeToday, policy: tentativePolicy, generated }).safe_until
+assert(utcFloor('2026-07-26T01:00:00+05:00') === '2026-09-23', 'the policy floor counts from the UTC date of a positive-offset generated time')
+assert(utcFloor('2026-07-25T22:00:00-05:00') === '2026-09-24', 'the policy floor counts from the UTC date of a negative-offset generated time')
+assert(utcFloor('2026-02-30T00:00:00Z') === null && utcFloor('2026-08-01T24:00:00Z') === null, 'the policy floor ignores generated times that are not RFC 3339 date-times')
+const tentativeFallbackEntry = { id: 'tentative-fallback-model', shutdown: '2026-09-29', date_precision: 'tentative' }
+const tentativeFallback = lifecycleFor(tentativeFallbackEntry, { ...undatedFloorOptions, via: 'vertex-ai' })
+assert(
+  lifecycleFor(tentativeFallbackEntry, undatedFloorOptions).safe_until === '2026-10-17' &&
+    tentativeFallback.via === 'publisher-fallback' && tentativeFallback.safe_until === '2026-09-29' && tentativeFallback.days === 26,
+  'publisher notice policy extends a tentative date without --via but not a publisher-fallback date under --via',
+)
+const noRowEntry = { id: 'norow-model' }
+const noRowLifecycle = lifecycleFor(noRowEntry, { ...undatedFloorOptions, via: 'azure-ai-foundry' })
+assert(
+  lifecycleFor(noRowEntry, undatedFloorOptions).safe_until === '2026-10-17' && noRowLifecycle.status === 'ok' && noRowLifecycle.safe_until === null,
+  'publisher notice policy sets safe_until without --via but not for a model with no row for the requested --via',
+)
+let hugePolicyFloor
+try {
+  hugePolicyFloor = lifecycleFor({ id: 'huge-policy-model' }, { ...undatedFloorOptions, policy: { ...tentativePolicy, min_notice_days: 100000000 } }).safe_until
+} catch (error) {
+  hugePolicyFloor = `threw ${error.message}`
+}
+assert(hugePolicyFloor === null, `a policy floor past the representable date range gives no safe_until (got ${hugePolicyFloor})`)
+assert(utcFloor('9999-12-31T00:00:00Z') === null, 'a policy floor past year 9999 gives no safe_until')
 const pastEarliestFinding = findingFromRef({
   file: 'fixture.py',
   line: 1,
@@ -1972,6 +3253,10 @@ for (const schemaFile of [
   'schema/model-eol.schedule.schema.json',
   'schema/model-eol.alert.schema.json',
   'schema/model-eol.plan.schema.json',
+  'schema/model-eol.eval.schema.json',
+  'schema/model-eol.feed-refresh-receipt.schema.json',
+  'schema/model-eol.npm-release-result.schema.json',
+  'schema/model-eol.verification.schema.json',
 ]) {
   JSON.parse(fs.readFileSync(path.join(root, schemaFile), 'utf8'))
   assert(true, `${schemaFile} parses as JSON`)

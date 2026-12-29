@@ -88,6 +88,23 @@ try {
   assert.equal(pending.changed, true)
   assert.equal(pending.pending, true)
   assert.equal(validateFeedRefreshReceipt(pending, { repoDir: repo }).matches, true)
+  const heldBackReceipt = createFeedRefreshReceipt({
+    repoDir: repo,
+    state: 'pending',
+    checkedAt,
+    refreshRunUrl: refreshRun,
+    refreshSha: sourceSha,
+    pendingPrUrl: 'https://github.com/thossullivan/model-eol/pull/123',
+    heldBack: [{ source: 'azure-ai-foundry', error: 'azure-ai-foundry lifecycle page has no recognised lifecycle table' }],
+  })
+  assert.equal(validateFeedRefreshReceipt(heldBackReceipt, { repoDir: repo, expectedRunUrl: refreshRun, expectedRefreshSha: sourceSha }).matches, true, 'the Pages receipt check accepts a pending receipt with held_back')
+  const heldBackReceiptFile = path.join(temp, 'held-back-receipt.json')
+  fs.writeFileSync(heldBackReceiptFile, `${JSON.stringify(heldBackReceipt, null, 2)}\n`)
+  const heldBackBuild = runBuilder(['--out-dir', path.join(temp, 'held-back-site'), '--receipt', heldBackReceiptFile, '--source-sha', sourceSha])
+  assert.equal(heldBackBuild.status, 0, `the public site builder accepts a receipt with held_back: ${heldBackBuild.stderr}`)
+  const heldBackHealth = JSON.parse(fs.readFileSync(path.join(temp, 'held-back-site', 'health.json'), 'utf8'))
+  assert.deepEqual(heldBackHealth.held_back, ['azure-ai-foundry'], 'health.json names the held-back sources of a partial receipt')
+  assert.equal(heldBackHealth.last_checked, checkedAt, 'last_checked stays the check time of the refresh run')
 
   const result = runBuilder([
     '--out-dir', output,
@@ -99,12 +116,16 @@ try {
   const schemaNames = fs.readdirSync(path.join(repo, 'schema')).filter(name => name.endsWith('.json')).sort()
   const feedNames = fs.readdirSync(path.join(repo, 'feeds')).filter(name => name.endsWith('.json')).sort()
   assert(schemaNames.includes('model-eol.check.schema.json'))
+  for (const name of ['model-eol.eval.schema.json', 'model-eol.feed-refresh-receipt.schema.json', 'model-eol.npm-release-result.schema.json']) {
+    assert(schemaNames.includes(name), `public site publishes receipt schema ${name}`)
+  }
   assert.deepEqual(fs.readdirSync(path.join(output, 'schema', '0.1')).sort(), schemaNames)
   assert.deepEqual(fs.readdirSync(path.join(output, 'feeds')).sort(), feedNames)
 
   const health = JSON.parse(fs.readFileSync(path.join(output, 'health.json'), 'utf8'))
   assert.equal(health.schema, 'model-eol/health@0.1')
   assert.equal(health.last_checked, checkedAt)
+  assert.deepEqual(health.held_back, [], 'health.json lists no held-back sources for a receipt that read every source')
   assert.equal(health.refresh_run, refreshRun)
   assert.equal(health.refresh_commit, sourceSha)
   assert.equal(health.published_commit, sourceSha)
@@ -144,6 +165,15 @@ try {
   ])
   assert.equal(mismatchedBuild.status, 1)
   assert.match(mismatchedBuild.stderr, /receipt does not match the feeds being published/)
+
+  const upperSourceOutput = path.join(temp, 'upper-source-site')
+  const upperSourceBuild = runBuilder([
+    '--out-dir', upperSourceOutput,
+    '--receipt', receiptFile,
+    '--source-sha', sourceSha.toUpperCase(),
+  ])
+  assert.equal(upperSourceBuild.status, 0, `an uppercase --source-sha is accepted: ${upperSourceBuild.stderr}`)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(upperSourceOutput, 'index.json'), 'utf8')).published_commit, sourceSha, 'an uppercase --source-sha is published lowercased')
 
   const wrongSourceBuild = runBuilder([
     '--out-dir', path.join(temp, 'wrong-source-site'),
@@ -344,6 +374,28 @@ try {
     attempts: 1,
     retryMs: 0,
   }), /baseUrl must be the canonical public contract root/)
+
+  const schemaOnlyInput = path.join(repo, 'feeds', 'amazon.json')
+  const schemaOnlyFeed = JSON.parse(fs.readFileSync(schemaOnlyInput, 'utf8'))
+  schemaOnlyFeed.source = ` ${schemaOnlyFeed.source}`
+  fs.writeFileSync(schemaOnlyInput, `${JSON.stringify(schemaOnlyFeed, null, 2)}\n`)
+  runGit(['-c', 'user.name=model-eol test', '-c', 'user.email=model-eol@example.test', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-am', 'schema-only feed defect'])
+  const schemaOnlySha = runGit(['rev-parse', 'HEAD'])
+  const schemaOnlyReceiptFile = path.join(temp, 'schema-only-receipt.json')
+  fs.writeFileSync(schemaOnlyReceiptFile, `${JSON.stringify(createFeedRefreshReceipt({
+    repoDir: repo,
+    state: 'clean',
+    checkedAt,
+    refreshRunUrl: refreshRun,
+    refreshSha: schemaOnlySha,
+  }), null, 2)}\n`)
+  const schemaOnlyBuild = runBuilder([
+    '--out-dir', path.join(temp, 'schema-only-site'),
+    '--receipt', schemaOnlyReceiptFile,
+    '--source-sha', schemaOnlySha,
+  ])
+  assert.equal(schemaOnlyBuild.status, 1, 'the public site build fails on a feed only the schema rejects')
+  assert.match(schemaOnlyBuild.stderr, /amazon\.json model [^:]+: source: must match format uri/)
 } finally {
   if (server) await new Promise(resolve => server.close(resolve))
   fs.rmSync(temp, { recursive: true, force: true })

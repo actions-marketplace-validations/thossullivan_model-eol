@@ -1,7 +1,7 @@
 {
   "spec": "model-eol/0.1",
   "publisher": "mistral",
-  "generated": "2026-09-09T00:49:46.824Z",
+  "generated": "2026-12-01T14:30:16.338Z",
   "source": "https://docs.mistral.ai/models",
   "models": [
     {
@@ -51,7 +51,7 @@
       "source": "https://docs.mistral.ai/models",
       "announced": "2026-03-31",
       "shutdown": "2026-04-30",
-      "replacement_note": "Mistral lists Ministral 3 8B as the alternative"
+      "replacement_note": "Mistral lists Ministral 3 (8B) as the alternative"
     },
     {
       "id": "labs-devstral-small-2512",
@@ -129,6 +129,7 @@
       "distributions": [
         {
           "via": "azure-ai-foundry",
+          "shutdown": "2026-12-09",
           "status": "active",
           "source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule"
         }
@@ -143,7 +144,8 @@
       "distributions": [
         {
           "via": "azure-ai-foundry",
-          "status": "active",
+          "shutdown": "2027-02-15",
+          "status": "legacy",
           "source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule"
         }
       ],
@@ -205,14 +207,14 @@
       "source": "https://docs.mistral.ai/models",
       "announced": "2025-12-02",
       "shutdown": "2025-12-31",
-      "replacement_note": "Mistral lists Ministral 3 3B as the alternative"
+      "replacement_note": "Mistral lists Ministral 3 (3B) as the alternative"
     },
     {
       "id": "ministral-8b-2410",
       "source": "https://docs.mistral.ai/models",
       "announced": "2025-12-02",
       "shutdown": "2025-12-31",
-      "replacement_note": "Mistral lists Ministral 3 8B as the alternative"
+      "replacement_note": "Mistral lists Ministral 3 (8B) as the alternative"
     },
     {
       "id": "mistral-small-2409",
@@ -226,7 +228,7 @@
       "source": "https://docs.mistral.ai/models",
       "announced": "2025-12-02",
       "shutdown": "2025-12-31",
-      "replacement_note": "Mistral lists Ministral 3 14B as the alternative"
+      "replacement_note": "Mistral lists Ministral 3 (14B) as the alternative"
     },
     {
       "id": "mistral-large-2407",
@@ -240,14 +242,14 @@
       "source": "https://docs.mistral.ai/models",
       "announced": "2026-05-22",
       "shutdown": "2026-07-31",
-      "replacement_note": "Mistral lists Ministral 3 8B as the alternative"
+      "replacement_note": "Mistral lists Ministral 3 (8B) as the alternative"
     },
     {
       "id": "open-codestral-mamba",
       "source": "https://docs.mistral.ai/models",
       "announced": "2025-06-06",
       "shutdown": "2025-06-06",
-      "replacement_note": "Mistral lists Codestral as the alternative"
+      "replacement_note": "Mistral lists Codestral 24.05 as the alternative"
     },
     {
       "id": "codestral-2405",
@@ -261,7 +263,7 @@
       "source": "https://docs.mistral.ai/models",
       "announced": "2024-11-30",
       "shutdown": "2025-03-30",
-      "replacement_note": "Mistral lists Ministral 3 8B as the alternative"
+      "replacement_note": "Mistral lists Ministral 3 (8B) as the alternative"
     },
     {
       "id": "open-mixtral-8x22b",
@@ -315,6 +317,83 @@
       "announced": "2024-11-30",
       "shutdown": "2025-03-30",
       "replacement_note": "Mistral lists Mistral Small 4 as the alternative"
+    },
+    {
+      "id": "zai-glm-5-2",
+      "source": "https://docs.mistral.ai/models",
+      "announced": "2026-09-29",
+      "shutdown": "2026-10-31",
+      "replacement_note": "Mistral lists GLM 5.3 as the alternative"
+    },
+    {
+      "id": "labs-leanstral-1-5",
+      "source": "https://docs.mistral.ai/models",
+      "announced": "2026-09-29",
+      "shutdown": "2026-09-30"
+    },
+    {
+      "id": "mistral-ocr-4-0",
+      "source": "https://docs.mistral.ai/models",
+      "distributions": [
+        {
+          "via": "azure-ai-foundry",
+          "shutdown": "2027-10-01",
+          "status": "active",
+          "source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule"
+        }
+      ],
+      "announced": "2026-09-29",
+      "shutdown": "2026-09-30",
+      "replacement_note": "Mistral lists OCR 4.1 as the alternative"
+    },
+    {
+      "id": "mistral-medium-3-5",
+      "source": "https://docs.mistral.ai/models",
+      "distributions": [
+        {
+          "via": "azure-ai-foundry",
+          "shutdown": "2027-10-01",
+          "status": "active",
+          "source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule"
+        }
+      ],
+      "announced": "2026-10-31",
+      "shutdown": "2027-04-30",
+      "replacement_note": "Mistral lists Mistral Large 4 as the alternative"
+    },
+    {
+      "id": "voxtral-mini-tts-2603",
+      "source": "https://docs.mistral.ai/models",
+      "announced": "2026-10-31",
+      "shutdown": "2027-04-30",
+      "replacement_note": "Mistral lists Voxtral Mini TTS 3 as the alternative"
+    },
+    {
+      "id": "mistral-large-2512",
+      "source": "https://docs.mistral.ai/models",
+      "announced": "2026-10-31",
+      "shutdown": "2027-04-30",
+      "replacement_note": "Mistral lists Mistral Large 4 as the alternative"
+    },
+    {
+      "id": "voxtral-mini-2602",
+      "source": "https://docs.mistral.ai/models",
+      "announced": "2026-10-31",
+      "shutdown": "2027-04-30",
+      "replacement_note": "Mistral lists Voxtral Mini Transcribe 3 as the alternative"
+    },
+    {
+      "id": "voxtral-mini-transcribe-realtime-2602",
+      "source": "https://docs.mistral.ai/models",
+      "announced": "2026-10-31",
+      "shutdown": "2027-04-30",
+      "replacement_note": "Mistral lists Voxtral Mini Transcribe Realtime 3 as the alternative"
+    },
+    {
+      "id": "codestral-2508",
+      "source": "https://docs.mistral.ai/models",
+      "announced": "2026-11-30",
+      "shutdown": "2026-12-31"
     }
   ]
 }
